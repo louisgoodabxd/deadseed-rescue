@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"deadseed-rescue/internal/baidu"
-	"deadseed-rescue/internal/baiduui"
+	"deadseed-rescue/internal/clouddl"
 	"deadseed-rescue/internal/qbittorrent"
 	"deadseed-rescue/internal/saveanna"
 	"deadseed-rescue/internal/scanner"
@@ -24,7 +24,7 @@ import (
 	"deadseed-rescue/internal/torrent"
 )
 
-const version = "0.2.0-go"
+const version = "0.3.0-go"
 
 type rescueRecord struct {
 	InfoHash       string `json:"info_hash"`
@@ -62,12 +62,14 @@ func main() {
 		err = cmdScan(args)
 	case "rescue", "probe":
 		err = cmdRescue(cmd, args)
-	case "ui-download":
-		err = cmdUIDownload(args)
-	case "ui-offline":
-		err = cmdUIOffline(args)
-	case "ui-share":
-		err = cmdUIShare(args)
+	case "offline-add":
+		err = cmdOfflineAdd(args)
+	case "offline-list":
+		err = cmdOfflineList(args)
+	case "offline-query":
+		err = cmdOfflineQuery(args)
+	case "offline-cancel":
+		err = cmdOfflineCancel(args)
 	case "export-share":
 		err = cmdExportShare(args)
 	case "import-share":
@@ -106,10 +108,11 @@ Core commands:
   login-check        Verify Baidu Netdisk cookie (prints uk & uname only)
   scan               Scan qBittorrent for rescuable dead partial torrents
   probe              Probe Baidu rapid-upload hit rate from a manifest
-  rescue             Dual-mode rescue: --mode=seed (download+verify+seed) or --mode=share (rapid-upload+share link)
-  ui-download        Retrieve file via Baidu Netdisk Windows client OCR UI clicks
-  ui-offline         Add magnet/ed2k/http(s) link via Baidu client 云添加 UI clicks (--url required)
-  ui-share           Create share link via Baidu client UI clicks and print clipboard result as JSON (--target required)
+  rescue             Dual-mode rescue: --mode=seed (API download+verify+seed) or --mode=share (rapid-upload+share link)
+  offline-add        Add magnet/ed2k/http(s)/torrent task via Baidu cloud_dl API
+  offline-list       List offline download tasks via Baidu cloud_dl API
+  offline-query      Query offline task status by IDs (--ids 1,2)
+  offline-cancel     Cancel an offline task (--id 1)
   export-share       Create Baidu share link + portable .deadseed.json manifest
   import-share       Verify/list/transfer a Baidu share link or .deadseed.json
   verify             Stream-verify local files against a .torrent SHA1 table
@@ -216,8 +219,6 @@ func cmdRescue(cmdName string, args []string) error {
 	dataRoot := fs.String("data-root", "", "Override partial files root directory")
 	saveDir := fs.String("save-dir", saveanna.DefaultPanDir, "Baidu cloud folder")
 	downloadDir := fs.String("download-dir", "", "Output download directory (mode=seed)")
-	useUIDL := fs.Bool("ui-download", false, "Use Baidu Netdisk Windows client OCR UI download")
-	baiduDLDir := fs.String("baidu-dl-dir", baiduui.DetectBaiduDownloadDir(), "Baidu client download dir")
 	torrentDir := fs.String("torrent-dir", "", "Directory with <hash>.torrent for SHA1 verification")
 	pcsgoBin := fs.String("pcsgo-bin", "", "Optional BaiduPCS-Go path")
 	replaceBack := fs.Bool("replace", false, "Replace original partial file after SHA1 check")
@@ -335,20 +336,7 @@ func cmdRescue(cmdName string, args []string) error {
 				if !*replaceBack && *downloadDir != "" {
 					dest = filepath.Join(*downloadDir, c.ContentMD5)
 				}
-				var dlPath string
-				var dlErr error
-				if *useUIDL {
-					sz := c.Size
-					dlPath, dlErr = baiduui.TriggerClientDownload(c.ContentMD5, baiduui.TriggerOptions{
-						DownloadDir: *baiduDLDir, ExpectedSize: &sz, Wait: 300 * time.Second,
-						Log: func(s string) { fmt.Println(s) },
-					})
-					if dlErr == nil && dlPath != "" && dest != dlPath {
-						dlErr = copyFile(dlPath, dest)
-					}
-				} else {
-					dlPath, dlErr = client.DownloadToFile(res.RemotePath, dest, res.FsID, *pcsgoBin, c.Size)
-				}
+				dlPath, dlErr := client.DownloadToFile(res.RemotePath, dest, res.FsID, *pcsgoBin, c.Size)
 				if dlErr != nil || dlPath == "" {
 					status = "ERROR"
 					msg = fmt.Sprintf("download failed: %v", dlErr)
@@ -453,80 +441,84 @@ func cmdRescue(cmdName string, args []string) error {
 	return nil
 }
 
-func cmdUIDownload(args []string) error {
-	fs := flag.NewFlagSet("ui-download", flag.ExitOnError)
-	target := fs.String("target", "", "Filename or folder in Baidu Netdisk (required)")
-	dlDir := fs.String("download-dir", baiduui.DetectBaiduDownloadDir(), "Client download directory")
-	expSize := fs.Int64("expected-size", 0, "Expected file size in bytes (0=ignore)")
-	waitSec := fs.Int("wait", 300, "Seconds to wait for completion")
-	verifyTor := fs.String("verify-torrent", "", "Optional .torrent for SHA1 check")
-	verifyFile := fs.String("verify-file", "", "Optional file name inside torrent")
+func cmdOfflineAdd(args []string) error {
+	fs := flag.NewFlagSet("offline-add", flag.ExitOnError)
+	cookieFile := fs.String("cookie-file", "baidu_cookie.txt", "Baidu cookie file")
+	rawURL := fs.String("url", "", "magnet:/ed2k://http(s):// or cloud .torrent path (required)")
+	saveDir := fs.String("save-dir", saveanna.DefaultPanDir, "Baidu save directory")
+	taskType := fs.Int("type", 0, "0=auto, 1=HTTP/ed2k, 2=BT torrent path, 4=magnet")
+	selectedIdx := fs.String("selected-idx", "", "Optional file indices for multi-file magnet/BT")
 	_ = fs.Parse(args)
-	if *target == "" {
-		return fmt.Errorf("--target is required")
+	if *rawURL == "" {
+		return fmt.Errorf("--url is required")
 	}
-	var expPtr *int64
-	if *expSize > 0 {
-		v := *expSize
-		expPtr = &v
-	}
-	path, err := baiduui.TriggerClientDownload(*target, baiduui.TriggerOptions{
-		DownloadDir: *dlDir, ExpectedSize: expPtr, Wait: time.Duration(*waitSec) * time.Second,
-		Log: func(s string) { fmt.Println(s) },
-	})
+	c, err := makeBaidu(*cookieFile)
 	if err != nil {
 		return err
 	}
-	if path == "" {
-		return fmt.Errorf("download did not complete or target not found")
-	}
-	fmt.Printf("OK: %s\n", path)
-	if *verifyTor != "" {
-		meta, err := torrent.ParseTorrent(*verifyTor)
-		if err != nil {
-			return err
-		}
-		entry := meta.FindFile(*verifyFile)
-		if entry == nil && len(meta.Files) == 1 {
-			entry = &meta.Files[0]
-		}
-		if entry == nil {
-			return fmt.Errorf("could not locate file entry in torrent")
-		}
-		res, err := torrent.InspectOwnedSpans(meta, *entry, path, true)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("SHA1 verified: %d/%d pieces\n", res.OkPieces, res.TotalPieces)
-		if res.OkPieces != res.TotalPieces {
-			return fmt.Errorf("SHA1 mismatch")
-		}
-	}
-	return nil
-}
-
-func cmdUIOffline(args []string) error {
-	fs := flag.NewFlagSet("ui-offline", flag.ExitOnError)
-	url := fs.String("url", "", "magnet:/ed2k://http(s):// URL to add via client offline download (required)")
-	_ = fs.Parse(args)
-	if *url == "" {
-		return fmt.Errorf("--url is required")
-	}
-	if err := baiduui.TriggerOfflineDownload(*url, baiduui.OfflineOptions{Log: func(s string) { fmt.Println(s) }}); err != nil {
+	res, err := clouddl.AddTask(c, *rawURL, *saveDir, *taskType, *selectedIdx)
+	if err != nil {
 		return err
 	}
-	fmt.Println("OK: offline task submitted")
+	printJSON(res)
 	return nil
 }
 
-func cmdUIShare(args []string) error {
-	fs := flag.NewFlagSet("ui-share", flag.ExitOnError)
-	target := fs.String("target", "", "Filename or folder in Baidu Netdisk (required)")
+func cmdOfflineList(args []string) error {
+	fs := flag.NewFlagSet("offline-list", flag.ExitOnError)
+	cookieFile := fs.String("cookie-file", "baidu_cookie.txt", "Baidu cookie file")
 	_ = fs.Parse(args)
-	if *target == "" {
-		return fmt.Errorf("--target is required")
+	c, err := makeBaidu(*cookieFile)
+	if err != nil {
+		return err
 	}
-	res, err := baiduui.TriggerCreateShareLink(*target, baiduui.ShareUIOptions{Log: func(s string) { fmt.Fprintln(os.Stderr, s) }})
+	res, err := clouddl.ListTasks(c)
+	if err != nil {
+		return err
+	}
+	printJSON(res)
+	return nil
+}
+
+func cmdOfflineQuery(args []string) error {
+	fs := flag.NewFlagSet("offline-query", flag.ExitOnError)
+	cookieFile := fs.String("cookie-file", "baidu_cookie.txt", "Baidu cookie file")
+	idsArg := fs.String("ids", "", "Comma-separated task IDs (required)")
+	_ = fs.Parse(args)
+	var ids []int64
+	for _, p := range strings.Split(*idsArg, ",") {
+		if n, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64); err == nil && n > 0 {
+			ids = append(ids, n)
+		}
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("--ids requires at least one numeric task_id")
+	}
+	c, err := makeBaidu(*cookieFile)
+	if err != nil {
+		return err
+	}
+	res, err := clouddl.QueryTasks(c, ids)
+	if err != nil {
+		return err
+	}
+	printJSON(res)
+	return nil
+}
+
+func cmdOfflineCancel(args []string) error {
+	fs := flag.NewFlagSet("offline-cancel", flag.ExitOnError)
+	cookieFile := fs.String("cookie-file", "baidu_cookie.txt", "Baidu cookie file")
+	id := fs.Int64("id", 0, "Task ID to cancel (required)")
+	_ = fs.Parse(args)
+	if *id <= 0 {
+		return fmt.Errorf("--id is required")
+	}
+	c, err := makeBaidu(*cookieFile)
+	if err != nil {
+		return err
+	}
+	res, err := clouddl.CancelTask(c, *id)
 	if err != nil {
 		return err
 	}

@@ -1,13 +1,19 @@
 # deadseed-rescue-go
 
-纯 **Go 标准库**重写的死种秒传救援工具（零 CGO、零外部运行依赖、单文件 Windows 二进制），已按真实调研结果原生集成 **`https://101.saveanna.ru/`**（Anna's Seed）。
+纯 **Go 标准库、纯 API 架构**的死种秒传救援工具（**已彻底移除客户端 UI 点击自动化**，全平台 Linux/macOS/Windows/NAS 无头可用，零 CGO、零外部运行依赖），原生集成 **`https://101.saveanna.ru/`**（Anna's Seed）。
 
 ## 两种运行模式
 
 | 模式 | 命令参数 | 流程 |
 | :--- | :--- | :--- |
-| **模式一（做种模式）** | `--mode=seed` | 读取 `101.saveanna.ru` 已审核网盘链接（或本地秒传命中） → 转存 / 百度客户端 UI OCR 点击下载 → 逐片 SHA1 校验 → 回写 qBittorrent 触发 `recheck` 做种 |
-| **模式二（纯链接分发模式）** | `--mode=share` | 百度 Cookie 秒传命中 → 调用 `pan.baidu.com/share/set` 生成永久分享链接 + 提取码 → 提交到 `101.saveanna.ru`（同时导出 `.deadseed.json`，**无需本人下载大文件**） |
+| **模式一（做种模式）** | `--mode=seed` | 读取 `101.saveanna.ru` 已审核网盘链接（或本地秒传命中） → API 转存 / `dlink` 或 `BaiduPCS-Go` 下载 → 流式逐片 SHA1 校验 → 回写 qBittorrent 触发 `recheck` 做种 |
+| **模式二（纯链接分发模式）** | `--mode=share` | 百度 Cookie 秒传命中 → `POST /share/set`（带 `bdstoken` + `app_id=250528`）生成分享链接与提取码 → 提交到 `101.saveanna.ru` 并导出 `.deadseed.json`（**无需本人下载大文件**） |
+
+## 百度网盘纯 API 能力
+- **秒传预上传**（`internal/baidu`）：`POST /api/precreate`
+- **直接下载**（`internal/baidu`）：`filemetas` `dlink`（保留 `User-Agent: pan.baidu.com`、拦截 `31326`/`31119`）或 `--pcsgo-bin`
+- **离线下载**（`internal/clouddl`）：`rest/2.0/services/cloud_dl`（`add_task` / `list_task` / `query_task` / `cancel_task` / `query_magnetinfo`）
+- **分享与转存**（`internal/share`）：`share/set` / `share/verify` / `share/list` / `share/transfer`（自动取 `bdstoken` 并分类 `115`/`110`/`-1`/`-6`/`112`）
 
 ## 101.saveanna.ru 接口与 JS / 网盘位置
 
@@ -43,10 +49,13 @@
 
 # 双模式批量救援（mode=seed 或 mode=share）
 .\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt rescue --mode=share --manifest candidates.json --share-manifest out.deadseed.json --submit-site
-.\deadseed-rescue-go.exe rescue --mode=seed --manifest candidates.json --ui-download --replace --recheck --torrent-dir BT_backup
+.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt rescue --mode=seed --manifest candidates.json --replace --recheck --torrent-dir BT_backup
 
-# 百度网盘 Windows 客户端 UI OCR 点击取回
-.\deadseed-rescue-go.exe ui-download --target <md5或目录名> --wait 300
+# 百度网盘离线下载 API（cloud_dl）
+.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-add --url "magnet:?xt=urn:btih:..." --save-dir /deadseed_rescue
+.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-list
+.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-query --ids 12345
+.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-cancel --id 12345
 
 # 启动内置本地 Web UI（默认 http://127.0.0.1:18920）
 .\deadseed-rescue-go.exe ui
