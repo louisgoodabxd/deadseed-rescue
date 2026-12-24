@@ -95,3 +95,32 @@ func TestClientPrecreateAndAccount(t *testing.T) {
 	}
 	_ = os.Stdout
 }
+
+func TestGetBDSTokenAndDlinkRiskError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/gettemplatevariable":
+			_, _ = w.Write([]byte(`{"errno":0,"result":{"bdstoken":"tok_abc123"}}`))
+		case "/rest/2.0/xpan/multimedia":
+			_, _ = w.Write([]byte(`{"errno":0,"list":[{"fs_id":1,"dlink":"` + "http://" + r.Host + `/dl/1"}]}`))
+		case "/dl/1":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error_code":31326,"error_msg":"user is not authorized"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := New("testbduss", "tok")
+	c.SetBaseURLForTest(srv.URL)
+	tok, err := c.GetBDSToken()
+	if err != nil || tok != "tok_abc123" {
+		t.Fatalf("GetBDSToken got %q err=%v", tok, err)
+	}
+	dest := t.TempDir() + "/out.bin"
+	_, err = c.DownloadToFile("/x", dest, 1, "", 10)
+	if err == nil || !IsDownloadRiskError(err) {
+		t.Fatalf("expected risk error 31326, got %v", err)
+	}
+}

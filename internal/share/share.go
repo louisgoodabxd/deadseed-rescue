@@ -105,6 +105,39 @@ func isZeroErrno(m map[string]any) bool {
 	}
 	return false
 }
+// ShareError carries Baidu share API error codes so callers can distinguish
+// 115 (file banned from sharing), 110 (daily rate limit), -1 (account banned),
+// and -6/112 (expired auth/bdstoken).
+type ShareError struct {
+	Errno int
+	Msg   string
+}
+
+func (e *ShareError) Error() string {
+	return fmt.Sprintf("创建分享链接失败: errno=%d %s", e.Errno, e.Msg)
+}
+
+func (e *ShareError) IsBannedFile() bool    { return e.Errno == 115 }
+func (e *ShareError) IsDailyLimit() bool    { return e.Errno == 110 }
+func (e *ShareError) IsAccountBanned() bool { return e.Errno == -1 }
+func (e *ShareError) IsAuthExpired() bool   { return e.Errno == -6 || e.Errno == 112 }
+
+func errnoInt(resp map[string]any) int {
+	switch v := errnoOf(resp).(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(v))
+		return n
+	default:
+		return -999
+	}
+}
+
 func CreateShareLink(client *baidu.Client, fsIDs []int64, pwd string, period int, remark string) (ShareLink, error) {
 	var ids []int64
 	for _, id := range fsIDs {
@@ -127,12 +160,17 @@ func CreateShareLink(client *baidu.Client, fsIDs []int64, pwd string, period int
 	if remark != "" {
 		form.Set("remark", remark)
 	}
-	resp, err := client.RequestJSON("POST", "https://pan.baidu.com/share/set?channel=chunlei&clienttype=0&web=1", form, map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Referer": "https://pan.baidu.com/disk/main"})
+	qs := url.Values{"channel": {"chunlei"}, "clienttype": {"0"}, "web": {"1"}, "app_id": {"250528"}}
+	// Best-effort bdstoken fetch; proceed even if test stub/session omits it.
+	if tok, err := client.GetBDSToken(); err == nil && tok != "" {
+		qs.Set("bdstoken", tok)
+	}
+	resp, err := client.RequestJSON("POST", "https://pan.baidu.com/share/set?"+qs.Encode(), form, map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Referer": "https://pan.baidu.com/disk/main"})
 	if err != nil {
 		return ShareLink{}, err
 	}
 	if !isZeroErrno(resp) {
-		return ShareLink{}, fmt.Errorf("创建分享链接失败: errno=%v %s", errnoOf(resp), strErr(resp, "errmsg", "show_msg"))
+		return ShareLink{}, &ShareError{Errno: errnoInt(resp), Msg: strErr(resp, "errmsg", "show_msg")}
 	}
 	link := strErr(resp, "link")
 	shorturl := strErr(resp, "shorturl")

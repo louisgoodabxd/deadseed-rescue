@@ -169,6 +169,7 @@ type Client struct {
 	httpClient    *http.Client
 	mu            sync.Mutex
 	uk            *int64
+	bdsToken      string
 }
 
 func New(bduss, stoken string) *Client {
@@ -435,6 +436,41 @@ func (c *Client) DeleteFiles(paths []string) error {
 	_, err := c.RequestJSON("POST", "https://pan.baidu.com/api/filemanager?opera=delete&async=2&onnest=fail", url.Values{"filelist": {string(fl)}}, map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
 	return err
 }
+func (c *Client) GetBDSToken() (string, error) {
+	c.mu.Lock()
+	if c.bdsToken != "" {
+		tok := c.bdsToken
+		c.mu.Unlock()
+		return tok, nil
+	}
+	c.mu.Unlock()
+	u := `https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22bdstoken%22%5D&channel=chunlei&web=1&clienttype=0&app_id=250528`
+	d, err := c.RequestJSON("GET", u, nil, map[string]string{"Referer": "https://pan.baidu.com/disk/main"})
+	if err != nil {
+		return "", err
+	}
+	if errno, ok := firstInt64(d, "errno"); ok && errno != 0 {
+		return "", newErr("gettemplatevariable failed: errno=%d %s", errno, firstStr(d, "errmsg"))
+	}
+	if res, ok := d["result"].(map[string]any); ok {
+		if tok, ok := res["bdstoken"].(string); ok && tok != "" {
+			c.mu.Lock()
+			c.bdsToken = tok
+			c.mu.Unlock()
+			return tok, nil
+		}
+	}
+	return "", newErr("bdstoken missing in gettemplatevariable response")
+}
+
+func IsDownloadRiskError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "31326") || strings.Contains(s, "31119") || strings.Contains(s, "anti hotlinking")
+}
+
 func (c *Client) GetDlink(fsID int64) (string, error) {
 	fsids, _ := json.Marshal([]int64{fsID})
 	u := "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=" + url.QueryEscape(string(fsids)) + "&dlink=1"
@@ -501,12 +537,32 @@ func (c *Client) DownloadToFile(remotePath, destPath string, fsID int64, pcsgoBi
 	}
 	req.Header.Set("User-Agent", PanDLUA)
 	req.Header.Set("Cookie", c.CookieHeader())
-	client := &http.Client{Timeout: 300 * time.Second}
+	client := &http.Client{
+		Timeout: 300 * time.Second,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return newErr("too many redirects downloading dlink")
+			}
+			// Preserve required UA across CDN redirects (files > ~20MB fail without it).
+			next.Header.Set("User-Agent", PanDLUA)
+			return nil
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var errObj map[string]any
+		if json.Unmarshal(body, &errObj) == nil {
+			code, _ := firstInt64(errObj, "error_code", "errno")
+			msg := firstStr(errObj, "error_msg", "errmsg")
+			return "", newErr("dlink HTTP %d (code=%d): %s", resp.StatusCode, code, msg)
+		}
+		return "", newErr("dlink HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
 	tmp := destPath + ".part"
 	f, err := os.Create(tmp)
 	if err != nil {

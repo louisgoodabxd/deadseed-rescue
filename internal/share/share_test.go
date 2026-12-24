@@ -94,3 +94,34 @@ func TestLoadEntriesJSONL(t *testing.T) {
 		t.Fatalf("%+v %v", entries, err)
 	}
 }
+
+func TestShareErrorClassificationAndBDSToken(t *testing.T) {
+	var sawBDSToken, sawAppID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/gettemplatevariable":
+			_, _ = w.Write([]byte(`{"errno":0,"result":{"bdstoken":"bds999"}}`))
+		case "/share/set":
+			sawBDSToken = r.URL.Query().Get("bdstoken")
+			sawAppID = r.URL.Query().Get("app_id")
+			_, _ = w.Write([]byte(`{"errno":115,"show_msg":"file banned"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := baidu.New("testbduss", "tok")
+	c.SetBaseURLForTest(srv.URL)
+	_, err := CreateShareLink(c, []int64{42}, "abcd", 0, "")
+	if sawBDSToken != "bds999" || sawAppID != "250528" {
+		t.Fatalf("expected bdstoken=bds999 app_id=250528, got %q %q", sawBDSToken, sawAppID)
+	}
+	se, ok := err.(*ShareError)
+	if !ok || !se.IsBannedFile() {
+		t.Fatalf("expected *ShareError(115), got %T %v", err, err)
+	}
+	if !(&ShareError{Errno: 110}).IsDailyLimit() || !(&ShareError{Errno: -1}).IsAccountBanned() || !(&ShareError{Errno: 112}).IsAuthExpired() {
+		t.Fatalf("ShareError classifiers failed")
+	}
+}
