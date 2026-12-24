@@ -42,9 +42,14 @@ func IsMD5Hex(s string) bool {
 // ---------- Bencode ----------
 // Decode types: int64, []byte, []any, map[string]any (keys are raw bytes as string).
 
-func Bdecode(data []byte) (any, int, error) { return bdecodeAt(data, 0) }
+const maxBdecodeDepth = 64
 
-func bdecodeAt(data []byte, idx int) (any, int, error) {
+func Bdecode(data []byte) (any, int, error) { return bdecodeAt(data, 0, 0) }
+
+func bdecodeAt(data []byte, idx int, depth int) (any, int, error) {
+	if depth > maxBdecodeDepth {
+		return nil, idx, terr("bencode nesting exceeds max depth %d", maxBdecodeDepth)
+	}
 	if idx >= len(data) {
 		return nil, idx, terr("unexpected end of bencoded data")
 	}
@@ -70,7 +75,7 @@ func bdecodeAt(data []byte, idx int) (any, int, error) {
 			if data[idx] == 'e' {
 				return out, idx + 1, nil
 			}
-			v, nidx, err := bdecodeAt(data, idx)
+			v, nidx, err := bdecodeAt(data, idx, depth+1)
 			if err != nil {
 				return nil, idx, err
 			}
@@ -87,7 +92,7 @@ func bdecodeAt(data []byte, idx int) (any, int, error) {
 			if data[idx] == 'e' {
 				return out, idx + 1, nil
 			}
-			kv, nidx, err := bdecodeAt(data, idx)
+			kv, nidx, err := bdecodeAt(data, idx, depth+1)
 			if err != nil {
 				return nil, idx, err
 			}
@@ -96,7 +101,7 @@ func bdecodeAt(data []byte, idx int) (any, int, error) {
 				return nil, idx, terr("bencode dict key must be bytes")
 			}
 			idx = nidx
-			v, nidx2, err := bdecodeAt(data, idx)
+			v, nidx2, err := bdecodeAt(data, idx, depth+1)
 			if err != nil {
 				return nil, idx, err
 			}
@@ -338,14 +343,43 @@ func ParseTorrentBytes(raw []byte) (*TorrentMeta, error) {
 	}, nil
 }
 
-// ResolveLocalFile returns the on-disk path for entry under rootDir.
+// SafeJoin joins root and rel, rejecting absolute/volume-relative rel and any escape from root.
+func SafeJoin(root, rel string) (string, error) {
+	if filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" || (len(rel) >= 2 && rel[1] == ':') {
+		return "", terr("absolute/volume-relative path not allowed: %q", rel)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absRoot, rel))
+	if err != nil {
+		return "", err
+	}
+	relToRoot, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return "", err
+	}
+	if relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(os.PathSeparator)) {
+		return "", terr("path escapes root: %q", rel)
+	}
+	return absTarget, nil
+}
+
+// ResolveLocalFile returns on-disk path for entry under rootDir, or "" if traversal detected.
 func ResolveLocalFile(meta *TorrentMeta, rootDir string, entry TorrentFile) string {
-	rel := filepath.FromSlash(entry.Path)
 	var candidates []string
 	if meta.IsMultiFile {
-		candidates = append(candidates, filepath.Join(rootDir, meta.Name, rel))
+		if x, err := SafeJoin(rootDir, filepath.Join(meta.Name, filepath.FromSlash(entry.Path))); err == nil {
+			candidates = append(candidates, x)
+		}
 	}
-	candidates = append(candidates, filepath.Join(rootDir, rel))
+	if x, err := SafeJoin(rootDir, filepath.FromSlash(entry.Path)); err == nil {
+		candidates = append(candidates, x)
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
 			return c
@@ -467,6 +501,9 @@ func ComputeSliceMD5(localPath string, size int64) (string, error) {
 
 // VerifyTorrentFiles streams every piece (hashing file segments incrementally).
 func VerifyTorrentFiles(meta *TorrentMeta, rootDir string) (int, int, error) {
+	if meta.PieceLength <= 0 {
+		return 0, 0, terr("invalid piece length")
+	}
 	type handle struct {
 		entry TorrentFile
 		f     *os.File

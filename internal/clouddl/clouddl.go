@@ -66,18 +66,10 @@ func buildURL(client *baidu.Client) string {
 }
 
 func checkRespErr(resp map[string]any) error {
-	code := 0
 	for _, k := range []string{"error_code", "errno"} {
 		if v, ok := resp[k]; ok {
-			switch x := v.(type) {
-			case float64:
-				code = int(x)
-			case int:
-				code = x
-			case string:
-				code, _ = strconv.Atoi(strings.TrimSpace(x))
-			}
-			if code != 0 {
+			code64, okNum := baidu.ToInt64(v)
+			if okNum && code64 != 0 {
 				msg := ""
 				for _, mk := range []string{"error_msg", "errmsg", "show_msg"} {
 					if s, ok := resp[mk].(string); ok && s != "" {
@@ -85,7 +77,7 @@ func checkRespErr(resp map[string]any) error {
 						break
 					}
 				}
-				return &CloudDLError{Code: code, Msg: msg}
+				return &CloudDLError{Code: int(code64), Msg: msg}
 			}
 		}
 	}
@@ -132,18 +124,9 @@ func AddTask(client *baidu.Client, sourceURL, savePath string, taskType int, sel
 	if err := checkRespErr(resp); err != nil {
 		return AddTaskResult{}, err
 	}
-	var taskID int64
-	switch v := resp["task_id"].(type) {
-	case float64:
-		taskID = int64(v)
-	case string:
-		taskID, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	}
-	rapid := 0
-	if v, ok := resp["rapid_download"].(float64); ok {
-		rapid = int(v)
-	}
-	return AddTaskResult{TaskID: taskID, RapidDownload: rapid, Raw: resp}, nil
+	taskID, _ := baidu.ToInt64(resp["task_id"])
+	rapid64, _ := baidu.ToInt64(resp["rapid_download"])
+	return AddTaskResult{TaskID: taskID, RapidDownload: int(rapid64), Raw: resp}, nil
 }
 
 // ListTasks fetches offline tasks for the current account.

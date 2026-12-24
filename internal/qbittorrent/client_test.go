@@ -76,6 +76,25 @@ func TestResumeFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestResumeNoFallbackOn500AndEmptyList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/torrents/info" {
+			w.Write([]byte(`[]`))
+			return
+		}
+		w.WriteHeader(500)
+		w.Write([]byte("boom"))
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "", "")
+	out, err := c.ListTorrents(nil)
+	if err != nil || out == nil || len(out) != 0 {
+		t.Fatalf("%v %v", out, err)
+	}
+	if err := c.Resume("H"); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected /start 500, got %v", err)
+	}
+}
 func TestLoginRejected(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("Fails.")) }))
 	defer srv.Close()

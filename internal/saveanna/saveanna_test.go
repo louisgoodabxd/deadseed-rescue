@@ -101,3 +101,39 @@ func TestClientRegisterLoginMapAndSubmit(t *testing.T) {
 		t.Fatalf("unexpected SubmitResult: %+v err=%v form=%s", res, err, gotSubmitForm)
 	}
 }
+
+func TestParseCardsPrefersPanURLAndBodyBound(t *testing.T) {
+	htmlPage := `<div class="seed-share-card"><a href="https://example.com/ad">ad</a><a href="https://pan.baidu.com/s/1real?pwd=ab12">pan</a><div class="seed-share-card__note">提取码：ab12</div></div></body><div class="seed-share-card"><a href="https://pan.baidu.com/s/1outside">x</a></div>`
+	// second card is after </body> but is its own card start; first card must pick pan URL not ad, and last-card bound at </body> only limits trailing junk in same block
+	cards := ParseShareCardsHTML(htmlPage)
+	if len(cards) == 0 || cards[0].URL != "https://pan.baidu.com/s/1real?pwd=ab12" {
+		t.Fatalf("%+v", cards)
+	}
+	// single card with trailing unrelated pan link after </body> in same block
+	html2 := `<div class="seed-share-card"><a href="https://pan.baidu.com/s/1first">x</a></body>https://pan.baidu.com/s/1trailing`
+	c2 := ParseShareCardsHTML(html2)
+	if len(c2) != 1 || c2[0].URL != "https://pan.baidu.com/s/1first" {
+		t.Fatalf("%+v", c2)
+	}
+}
+func TestSubmitRedirectToLoginNotSuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/account/" {
+			_, _ = w.Write([]byte(`<html>login</html>`))
+			return
+		}
+		http.Redirect(w, r, "/account/", http.StatusSeeOther)
+	}))
+	defer srv.Close()
+	c := New(srv.URL)
+	res, err := c.SubmitTorrentShare("dead01", ShareSubmission{ShareURL: "https://pan.baidu.com/s/1test", Note: "n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success || res.FinalPath != "/account/" {
+		t.Fatalf("%+v", res)
+	}
+	if r := classifySubmitResponseFull("https://x/map/torrent/a/", 200, `<div class="seed-alert--success">ok</div>`, "/account/"); !r.Success {
+		t.Fatalf("explicit success should win: %+v", r)
+	}
+}

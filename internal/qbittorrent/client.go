@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,7 @@ type TorrentFileInfo struct {
 }
 
 type Client struct {
+	mu       sync.Mutex
 	BaseURL  string
 	Username string
 	Password string
@@ -46,7 +48,7 @@ type Client struct {
 
 func New(baseURL, username, password string) *Client {
 	jar, _ := cookiejar.New(nil)
-	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Username: username, Password: password, Timeout: 30 * time.Second, http: &http.Client{Jar: jar}}
+	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Username: username, Password: password, Timeout: 30 * time.Second, http: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
 }
 func NewWithHTTP(baseURL, username, password string, hc *http.Client, timeout time.Duration) *Client {
 	c := New(baseURL, username, password)
@@ -60,9 +62,10 @@ func NewWithHTTP(baseURL, username, password string, hc *http.Client, timeout ti
 }
 func (c *Client) HTTPClient() *http.Client { return c.http }
 
+func (c *Client) setLoggedIn(v bool) { c.mu.Lock(); c.loggedIn = v; c.mu.Unlock() }
 func (c *Client) Login() error {
 	if c.Username == "" && c.Password == "" {
-		c.loggedIn = true
+		c.setLoggedIn(true)
 		return nil
 	}
 	text, err := c.postForm("/api/v2/auth/login", url.Values{"username": {c.Username}, "password": {c.Password}}, false)
@@ -72,16 +75,21 @@ func (c *Client) Login() error {
 	if strings.TrimSpace(text) != "Ok." {
 		return qerr("qBittorrent login rejected: %q", text)
 	}
-	c.loggedIn = true
+	c.setLoggedIn(true)
 	return nil
 }
 func (c *Client) ensureLogin() error {
-	if c.loggedIn {
+	c.mu.Lock()
+	logged := c.loggedIn
+	c.mu.Unlock()
+	if logged {
 		return nil
 	}
 	return c.Login()
 }
 func (c *Client) client() *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.http == nil {
 		jar, _ := cookiejar.New(nil)
 		c.http = &http.Client{Jar: jar, Timeout: c.Timeout}
@@ -99,7 +107,7 @@ func (c *Client) do(req *http.Request) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return "", err
 	}
@@ -170,7 +178,7 @@ func (c *Client) ListTorrents(hashes []string) ([]TorrentInfo, error) {
 	if err := json.Unmarshal([]byte(text), &raw); err != nil {
 		return nil, qerr("unexpected torrents/info response")
 	}
-	var out []TorrentInfo
+	out := []TorrentInfo{}
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		return nil, err
 	}
@@ -199,9 +207,13 @@ func (c *Client) Recheck(hash string) error {
 	return err
 }
 func (c *Client) Resume(hash string) error {
-	if _, err := c.postForm("/api/v2/torrents/start", url.Values{"hashes": {hash}}, true); err != nil {
+	_, err := c.postForm("/api/v2/torrents/start", url.Values{"hashes": {hash}}, true)
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") {
 		_, err2 := c.postForm("/api/v2/torrents/resume", url.Values{"hashes": {hash}}, true)
 		return err2
 	}
-	return nil
+	return err
 }

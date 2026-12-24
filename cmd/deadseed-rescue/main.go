@@ -3,12 +3,17 @@ package main
 import (
 	"bufio"
 	"crypto/md5"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,7 +29,66 @@ import (
 	"deadseed-rescue/internal/torrent"
 )
 
-const version = "0.3.0-go"
+const version = "0.3.1-go"
+
+func safeJoin(root, rel string) (string, error) {
+	if rel == "" || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" || (len(rel) > 1 && rel[1] == ':') {
+		return "", fmt.Errorf("unsafe path: %s", rel)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(absRoot, filepath.FromSlash(rel))
+	r, err := filepath.Rel(absRoot, target)
+	if err != nil {
+		return "", err
+	}
+	if r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes root: %s", rel)
+	}
+	return target, nil
+}
+
+func anyToInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := x.Float64(); err == nil {
+			return int64(f), true
+		}
+		return 0, false
+	case string:
+		t := strings.TrimSpace(x)
+		if n, err := strconv.ParseInt(t, 10, 64); err == nil {
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(t, 64); err == nil {
+			return int64(f), true
+		}
+	}
+	return 0, false
+}
+
+func isHexLen(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
 
 type rescueRecord struct {
 	InfoHash       string `json:"info_hash"`
@@ -222,6 +286,7 @@ func cmdRescue(cmdName string, args []string) error {
 	torrentDir := fs.String("torrent-dir", "", "Directory with <hash>.torrent for SHA1 verification")
 	pcsgoBin := fs.String("pcsgo-bin", "", "Optional BaiduPCS-Go path")
 	replaceBack := fs.Bool("replace", false, "Replace original partial file after SHA1 check")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow --replace without full SHA1 verification (unsafe)")
 	recheck := fs.Bool("recheck", false, "Trigger qBittorrent recheck after replace")
 	qbURL := fs.String("qb-url", "http://127.0.0.1:8080", "qBittorrent WebUI URL")
 	qbUser := fs.String("qb-user", os.Getenv("QB_USER"), "qBittorrent username")
@@ -276,7 +341,13 @@ func cmdRescue(cmdName string, args []string) error {
 		if *dataRoot != "" {
 			root = *dataRoot
 		}
-		localPath := filepath.Join(root, filepath.FromSlash(c.File))
+		localPath, sjErr := safeJoin(root, c.File)
+		if sjErr != nil {
+			counts["SKIP"]++
+			appendRecord(*statePath, rescueRecord{InfoHash: c.InfoHash, File: c.File, ContentMD5: c.ContentMD5, Size: c.Size, Status: "SKIP", Message: sjErr.Error(), Timestamp: time.Now().Unix()})
+			processed++
+			continue
+		}
 		if _, err := os.Stat(localPath); err != nil {
 			counts["SKIP"]++
 			appendRecord(*statePath, rescueRecord{InfoHash: c.InfoHash, File: c.File, ContentMD5: c.ContentMD5, Size: c.Size, Status: "SKIP", Message: "file missing", Timestamp: time.Now().Unix()})
@@ -313,6 +384,11 @@ func cmdRescue(cmdName string, args []string) error {
 		if pLen > baidu.ProofBytes {
 			pLen = baidu.ProofBytes
 		}
+		if off < 0 || pLen < 0 || off+pLen > int64(len(head)) {
+			counts["SKIP"]++
+			processed++
+			continue
+		}
 		proof := head[off : off+pLen]
 		remotePath := baidu.NormalizeRemotePath(strings.TrimRight(*saveDir, "/") + "/" + c.ContentMD5)
 		res, err := client.Precreate(remotePath, c.Size, c.ContentMD5, sliceMD5, proof, ts, nil, 3)
@@ -334,6 +410,13 @@ func cmdRescue(cmdName string, args []string) error {
 			if !isProbe && runMode == "seed" {
 				dest := localPath + ".rescue_tmp"
 				if !*replaceBack && *downloadDir != "" {
+					if !isHexLen(c.ContentMD5, 32) {
+						status = "ERROR"
+						msg = "invalid content MD5"
+						counts[status]++
+						processed++
+						continue
+					}
 					dest = filepath.Join(*downloadDir, c.ContentMD5)
 				}
 				dlPath, dlErr := client.DownloadToFile(res.RemotePath, dest, res.FsID, *pcsgoBin, c.Size)
@@ -341,8 +424,8 @@ func cmdRescue(cmdName string, args []string) error {
 					status = "ERROR"
 					msg = fmt.Sprintf("download failed: %v", dlErr)
 				} else {
-					okReplace := true
-					if *torrentDir != "" && c.InfoHash != "" {
+					okReplace := *allowUnverified
+					if *torrentDir != "" && isHexLen(c.InfoHash, 40) {
 						tp := filepath.Join(*torrentDir, c.InfoHash+".torrent")
 						if meta, merr := torrent.ParseTorrent(tp); merr == nil {
 							entry := meta.FindFile(c.File)
@@ -352,7 +435,7 @@ func cmdRescue(cmdName string, args []string) error {
 							if entry != nil {
 								if after, aerr := torrent.InspectOwnedSpans(meta, *entry, dest, true); aerr == nil {
 									verified = fmt.Sprintf("%d/%d", after.OkPieces, after.TotalPieces)
-									okReplace = after.OkPieces == after.TotalPieces
+									okReplace = (after.OkPieces == after.TotalPieces) || *allowUnverified
 								}
 							}
 						}
@@ -362,9 +445,15 @@ func cmdRescue(cmdName string, args []string) error {
 							if err := os.Rename(dest, localPath); err == nil {
 								status = "RESCUED"
 								recheckSet[c.InfoHash] = true
-							} else {
+							} else if cerr := copyFile(dest, localPath); cerr != nil {
 								status = "ERROR"
-								msg = err.Error()
+								msg = cerr.Error()
+							} else if rerr := os.Remove(dest); rerr != nil {
+								status = "ERROR"
+								msg = rerr.Error()
+							} else {
+								status = "RESCUED"
+								recheckSet[c.InfoHash] = true
 							}
 						} else {
 							_ = os.Remove(dest)
@@ -392,12 +481,17 @@ func cmdRescue(cmdName string, args []string) error {
 
 	if *recheck && len(recheckSet) > 0 {
 		qb := qbittorrent.New(*qbURL, *qbUser, *qbPass)
-		_ = qb.Login()
+		if err := qb.Login(); err != nil {
+			fmt.Fprintf(os.Stderr, "WARN qb login: %v\n", err)
+		}
 		for h := range recheckSet {
-			_ = qb.Recheck(h)
+			if err := qb.Recheck(h); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN qb recheck %s: %v\n", h, err)
+			}
 		}
 	}
 
+	var shareFatal error
 	// Mode 2: create share link & optionally submit to 101.saveanna.ru
 	if !isProbe && runMode == "share" && len(savedEntries) > 0 {
 		var fsIDs []int64
@@ -409,17 +503,37 @@ func cmdRescue(cmdName string, args []string) error {
 		if len(fsIDs) > 0 {
 			sl, serr := share.CreateShareLink(client, fsIDs, *sharePwd, 0, "deadseed-rescue")
 			if serr != nil {
-				fmt.Fprintf(os.Stderr, "WARN create share link: %v\n", serr)
+				var se *share.ShareError
+				if errors.As(serr, &se) {
+					switch se.Errno {
+					case 110:
+						fmt.Fprintf(os.Stderr, "ERROR share errno=110 daily limit: %v\n", serr)
+						shareFatal = serr
+					case -1:
+						fmt.Fprintf(os.Stderr, "ERROR share errno=-1 account banned: %v\n", serr)
+						shareFatal = serr
+					case 115:
+						fmt.Fprintf(os.Stderr, "WARN share errno=115 banned file: %v\n", serr)
+					default:
+						fmt.Fprintf(os.Stderr, "WARN create share link errno=%d: %v\n", se.Errno, serr)
+					}
+				} else {
+					fmt.Fprintf(os.Stderr, "WARN create share link: %v\n", serr)
+				}
 			} else {
 				m := share.BuildManifest("deadseed-rescue", savedEntries, &sl)
 				if *shareOut != "" {
-					_ = share.SaveManifest(*shareOut, m)
+					if err := share.SaveManifest(*shareOut, m); err != nil {
+						fmt.Fprintf(os.Stderr, "WARN save share manifest: %v\n", err)
+					}
 				}
 				fmt.Println(share.FormatShareText(m))
 				if *submitSite {
 					sa := saveanna.New(*siteURL)
 					if *siteKey != "" {
-						_, _ = sa.Login(*siteKey, "")
+						if _, err := sa.Login(*siteKey, ""); err != nil {
+							fmt.Fprintf(os.Stderr, "WARN saveanna login: %v\n", err)
+						}
 					}
 					byHash := map[string]share.DistributionEntry{}
 					for _, e := range savedEntries {
@@ -438,6 +552,9 @@ func cmdRescue(cmdName string, args []string) error {
 	}
 
 	printJSON(counts)
+	if shareFatal != nil {
+		return fmt.Errorf("share link creation failed: %w", shareFatal)
+	}
 	return nil
 }
 
@@ -644,19 +761,19 @@ func cmdImportShare(args []string) error {
 	if list, ok := info["list"].([]any); ok {
 		for _, item := range list {
 			if m, ok := item.(map[string]any); ok {
-				if v, ok := m["fs_id"].(float64); ok && v > 0 {
-					ids = append(ids, int64(v))
+				if v, ok := anyToInt64(m["fs_id"]); ok && v > 0 {
+					ids = append(ids, v)
 				}
 			}
 		}
 	}
 	shareID := manifestShareID
-	if v, ok := info["share_id"].(float64); ok && v > 0 {
-		shareID = int64(v)
+	if v, ok := anyToInt64(info["share_id"]); ok && v > 0 {
+		shareID = v
 	}
 	var fromUK int64
-	if v, ok := info["uk"].(float64); ok && v > 0 {
-		fromUK = int64(v)
+	if v, ok := anyToInt64(info["uk"]); ok && v > 0 {
+		fromUK = v
 	}
 	res, err := share.TransferShare(c, shareID, fromUK, ids, *destDir, randsk, surl)
 	if err != nil {
@@ -809,30 +926,105 @@ func cmdSaveAnnaSubmit(args []string) error {
 	return nil
 }
 
+func validateAllowedSite(raw string, allowed []string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("site_url must be https URL on allowed host")
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return "", fmt.Errorf("loopback site_url rejected")
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+		return "", fmt.Errorf("private/loopback site_url rejected")
+	}
+	for _, a := range allowed {
+		a = strings.TrimSpace(a)
+		if aun, err := url.Parse(a); err == nil && aun.Host != "" {
+			a = aun.Hostname()
+		}
+		if strings.EqualFold(host, a) {
+			return strings.TrimRight(raw, "/"), nil
+		}
+	}
+	return "", fmt.Errorf("site_url host not in --allowed-site: %s", host)
+}
+
 func cmdWebUI(args []string) error {
 	fs := flag.NewFlagSet("ui", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:18920", "Listen address")
+	allowedSite := fs.String("allowed-site", "https://101.saveanna.ru", "Comma-separated allowed https site hosts/URLs")
 	_ = fs.Parse(args)
-
+	allowed := strings.Split(*allowedSite, ",")
+	tokBytes := make([]byte, 32)
+	if _, err := rand.Read(tokBytes); err != nil {
+		return err
+	}
+	csrfToken := hex.EncodeToString(tokBytes)
+	checkPost := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return false
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(csrfToken)) != 1 {
+			http.Error(w, "bad CSRF token", http.StatusForbidden)
+			return false
+		}
+		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			http.Error(w, "Content-Type must be application/json", http.StatusBadRequest)
+			return false
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if ou, err := url.Parse(origin); err != nil || !strings.EqualFold(ou.Host, r.Host) {
+				http.Error(w, "bad Origin", http.StatusForbidden)
+				return false
+			}
+		}
+		return true
+	}
+	if host, _, err := net.SplitHostPort(*addr); err == nil {
+		isLoop := host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			isLoop = true
+		}
+		if !isLoop {
+			fmt.Fprintf(os.Stderr, "SECURITY WARNING: --addr %s is not loopback; WebUI (with CSRF token) will be network-accessible.\n", *addr)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, webUIHTML)
+		_, _ = io.WriteString(w, strings.ReplaceAll(webUIHTML, "__CSRF_TOKEN__", csrfToken))
 	})
 	mux.HandleFunc("/api/assets", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(saveanna.DefaultAssets(r.URL.Query().Get("site")))
+		siteRaw := r.URL.Query().Get("site")
+		if siteRaw == "" {
+			siteRaw = strings.TrimSpace(allowed[0])
+		}
+		site, verr := validateAllowedSite(siteRaw, allowed)
+		if verr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": verr.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(saveanna.DefaultAssets(site))
 	})
 	mux.HandleFunc("/api/saveanna/register", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		if !checkPost(w, r) {
 			return
 		}
 		var req struct {
 			SiteURL string `json:"site_url"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		sa := saveanna.New(req.SiteURL)
+		site, verr := validateAllowedSite(req.SiteURL, allowed)
+		if verr != nil {
+			http.Error(w, verr.Error(), http.StatusBadRequest)
+			return
+		}
+		sa := saveanna.New(site)
 		res, err := sa.Register("")
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
@@ -843,8 +1035,7 @@ func cmdWebUI(args []string) error {
 		_ = json.NewEncoder(w).Encode(res)
 	})
 	mux.HandleFunc("/api/saveanna/submit", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		if !checkPost(w, r) {
 			return
 		}
 		var req struct {
@@ -859,7 +1050,12 @@ func cmdWebUI(args []string) error {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		sa := saveanna.New(req.SiteURL)
+		site, verr := validateAllowedSite(req.SiteURL, allowed)
+		if verr != nil {
+			http.Error(w, verr.Error(), http.StatusBadRequest)
+			return
+		}
+		sa := saveanna.New(site)
 		if req.Key != "" {
 			if _, err := sa.Login(req.Key, ""); err != nil {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -880,8 +1076,21 @@ func cmdWebUI(args []string) error {
 		_ = json.NewEncoder(w).Encode(res)
 	})
 	mux.HandleFunc("/api/saveanna/fetch", func(w http.ResponseWriter, r *http.Request) {
-		sa := saveanna.New(r.URL.Query().Get("site"))
-		cards, _, err := sa.FetchTorrentShares(r.URL.Query().Get("btih"))
+		if !checkPost(w, r) {
+			return
+		}
+		var req struct {
+			SiteURL string `json:"site_url"`
+			BTIH    string `json:"btih"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		site, verr := validateAllowedSite(req.SiteURL, allowed)
+		if verr != nil {
+			http.Error(w, verr.Error(), http.StatusBadRequest)
+			return
+		}
+		sa := saveanna.New(site)
+		cards, _, err := sa.FetchTorrentShares(req.BTIH)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
@@ -921,13 +1130,13 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:aut
 <div class="row"><button onclick="fetchShares()">查询已通过链接（模式一）</button><button class="alt" onclick="submitShare()">提交分享链接（模式二）</button></div></div>
 <pre id="out">就绪。</pre>
 <script>
-let mode='seed';
+let mode='seed';const CSRF='__CSRF_TOKEN__';const csrfH=()=>({'Content-Type':'application/json','X-CSRF-Token':CSRF});
 const out=v=>document.getElementById('out').textContent=typeof v==='string'?v:JSON.stringify(v,null,2);
 function setMode(m){mode=m;document.getElementById('modeDesc').textContent=m==='seed'?'当前：模式一（读取分享链接 → 转存/客户端 UI 下载 → SHA1 校验做种）':'当前：模式二（秒传生成分享链接 → 提交到 101.saveanna.ru 替代做种）';}
 async function loadAssets(){out(await (await fetch('/api/assets?site='+encodeURIComponent(site.value))).json());}
-async function reg(){const r=await fetch('/api/saveanna/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({site_url:site.value})});const j=await r.json();if(j.key)key.value=j.key;out(j);}
-async function fetchShares(){out(await (await fetch('/api/saveanna/fetch?site='+encodeURIComponent(site.value)+'&btih='+encodeURIComponent(btih.value))).json());}
-async function submitShare(){const r=await fetch('/api/saveanna/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({site_url:site.value,key:key.value,btih:btih.value,share_url:shareurl.value,pwd:pwd.value,pan_dir:pandir.value})});out(await r.json());}
+async function reg(){const r=await fetch('/api/saveanna/register',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:site.value})});const j=await r.json();if(j.key)key.value=j.key;out(j);}
+async function fetchShares(){const r=await fetch('/api/saveanna/fetch',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:site.value,btih:btih.value})});out(await r.json());}
+async function submitShare(){const r=await fetch('/api/saveanna/submit',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:site.value,key:key.value,btih:btih.value,share_url:shareurl.value,pwd:pwd.value,pan_dir:pandir.value})});out(await r.json());}
 </script></body></html>`
 
 func loadDoneKeys(path string) map[string]bool {

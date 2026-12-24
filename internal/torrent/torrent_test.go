@@ -111,9 +111,64 @@ func TestMultiFileAndResolve(t *testing.T) {
 }
 func TestEmptyFileOwned(t *testing.T) {
 	_, meta := buildTorrent(t, []byte{}, 4096)
-	res, err := InspectOwnedSpans(meta, meta.Files[0], filepath.Join(t.TempDir(), "x"), true)
-	// empty size shortcut only after stat succeeds in Python impl stat first; Go same via os.Stat -> missing error expected
-	if err == nil {
-		t.Fatalf("expected missing error, got %+v", res)
+	p := filepath.Join(t.TempDir(), "f.bin")
+	if err := os.WriteFile(p, []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := InspectOwnedSpans(meta, meta.Files[0], p, true)
+	if err != nil || !res.SliceOk || res.FileSize != 0 || len(res.Spans) != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+func TestSafeJoinTraversal(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"../escape", "../../etc/passwd", filepath.Join(root, "abs"), `C:\evil`, `C:evil`, "sub/../../escape"} {
+		if _, err := SafeJoin(root, rel); err == nil {
+			t.Fatalf("expected rejection %q", rel)
+		}
+	}
+	if got, err := SafeJoin(root, "sub/file.txt"); err != nil || got != filepath.Join(root, "sub", "file.txt") {
+		t.Fatalf("%s %v", got, err)
+	}
+	_, meta := buildTorrent(t, []byte("hi"), 4096)
+	bad := meta.Files[0]
+	bad.Path = "../escape.txt"
+	if got := ResolveLocalFile(meta, root, bad); got != "" {
+		t.Fatalf("traversal resolved to %q", got)
+	}
+}
+func TestThreeFileSinglePieceSpan(t *testing.T) {
+	contents := [][]byte{[]byte("aaa"), []byte("bb"), []byte("c")}
+	full := append(append(append([]byte{}, contents[0]...), contents[1]...), contents[2]...)
+	s := sha1.Sum(full)
+	mk := func(b []byte, name string) map[string]any {
+		return map[string]any{"length": int64(len(b)), "path": []any{[]byte(name)}}
+	}
+	info := map[string]any{"name": "root", "piece length": int64(16384), "pieces": append([]byte{}, s[:]...), "files": []any{mk(contents[0], "a"), mk(contents[1], "b"), mk(contents[2], "c")}}
+	raw, _ := Bencode(map[string]any{"info": info})
+	meta, err := ParseTorrentBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for i, e := range meta.Files {
+		p := ResolveLocalFile(meta, dir, e)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, contents[i], 0o644)
+	}
+	ok, total, err := VerifyTorrentFiles(meta, dir)
+	if err != nil || ok != 1 || total != 1 {
+		t.Fatalf("verify %d %d %v", ok, total, err)
+	}
+	// Middle file spans within single piece: not piece-aligned, so InspectOwnedSpans requires piece within file bounds -> SliceOk false but no error; first file also partial-piece.
+	// Verify via corrupted middle file yields 0 ok.
+	p1 := ResolveLocalFile(meta, dir, meta.Files[1])
+	os.WriteFile(p1, []byte("XX"), 0o644)
+	ok, _, _ = VerifyTorrentFiles(meta, dir)
+	if ok != 0 {
+		t.Fatal("expected corrupt piece")
+	}
+	if _, err := InspectOwnedSpans(meta, meta.Files[1], p1, true); err != nil {
+		t.Fatal(err)
 	}
 }

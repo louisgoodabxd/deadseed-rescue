@@ -25,6 +25,26 @@ func server() *httptest.Server {
 		}
 	}))
 }
+func TestInvalidPieceRangeNotFirstOk(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/torrents/info":
+			w.Write([]byte(`[{"hash":"H1","name":"t","save_path":"/dl","progress":0.5,"num_seeds":0}]`))
+		case "/api/v2/torrents/files":
+			w.Write([]byte(`[{"name":"` + md5name + `","size":300000,"progress":0.5}]`))
+		case "/api/v2/torrents/pieceStates":
+			w.Write([]byte(`[2]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := qbittorrent.New(srv.URL, "", "")
+	sum, cands, err := ScanQBittorrent(c, ScanOptions{RequireFirstPiece: true})
+	if err != nil || len(cands) != 0 || sum.MD5NamedFiles != 0 {
+		t.Fatalf("%+v %+v %v", sum, cands, err)
+	}
+}
 func TestScanAndManifest(t *testing.T) {
 	srv := server()
 	defer srv.Close()

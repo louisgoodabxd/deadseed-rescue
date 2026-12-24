@@ -84,6 +84,7 @@ func ResolveContentMD5(rel string, md5Map map[string]string) string {
 	return ""
 }
 
+// ScanOptions: MinSize==0 means default torrent.SliceBytes (existing callers/tests rely on this); negative disables minimum.
 type ScanOptions struct {
 	Workers           int
 	MinSize           int64
@@ -160,6 +161,17 @@ func ScanQBittorrent(client *qbittorrent.Client, opts ScanOptions) (ScanSummary,
 		md5Count += r.md5n
 		candidates = append(candidates, r.found...)
 	}
+	seenCand := map[[3]string]bool{}
+	deduped := candidates[:0]
+	for _, cand := range candidates {
+		k := [3]string{cand.InfoHash, cand.File, cand.ContentMD5}
+		if seenCand[k] {
+			continue
+		}
+		seenCand[k] = true
+		deduped = append(deduped, cand)
+	}
+	candidates = deduped
 	unique := map[string]bool{}
 	var totalBytes, missingBytes int64
 	for _, c := range candidates {
@@ -197,15 +209,14 @@ func scanOne(client *qbittorrent.Client, t qbittorrent.TorrentInfo, minSize, max
 		if cmd5 == "" {
 			continue
 		}
-		md5n++
-		firstP := 0
-		if len(f.PieceRange) > 0 {
-			firstP = f.PieceRange[0]
+		firstOk := false
+		if len(f.PieceRange) == 2 && f.PieceRange[0] >= 0 && f.PieceRange[1] >= f.PieceRange[0] && f.PieceRange[0] < len(pstates) {
+			firstOk = pstates[f.PieceRange[0]] == 2
 		}
-		firstOk := firstP < len(pstates) && pstates[firstP] == 2
 		if requireFirst && !firstOk {
 			continue
 		}
+		md5n++
 		found = append(found, Candidate{InfoHash: t.Hash, TorrentName: t.Name, SavePath: t.SavePath, File: f.Name, Size: f.Size, Progress: math.Round(f.Progress*1e6) / 1e6, ContentMD5: cmd5, FirstPieceOk: firstOk})
 	}
 	return scanResult{inc: inc, md5n: md5n, found: found}

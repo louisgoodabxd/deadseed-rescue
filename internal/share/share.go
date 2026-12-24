@@ -100,11 +100,20 @@ func isZeroErrno(m map[string]any) bool {
 		return v == 0
 	case int:
 		return v == 0
+	case int64:
+		return v == 0
+	case json.Number:
+		n, err := v.Int64()
+		return err == nil && n == 0
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return err == nil && n == 0
 	case nil:
 		return false
 	}
 	return false
 }
+
 // ShareError carries Baidu share API error codes so callers can distinguish
 // 115 (file banned from sharing), 110 (daily rate limit), -1 (account banned),
 // and -6/112 (expired auth/bdstoken).
@@ -130,6 +139,9 @@ func errnoInt(resp map[string]any) int {
 		return v
 	case int64:
 		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
 	case string:
 		n, _ := strconv.Atoi(strings.TrimSpace(v))
 		return n
@@ -152,8 +164,8 @@ func CreateShareLink(client *baidu.Client, fsIDs []int64, pwd string, period int
 	if code == "" {
 		code = GeneratePwd(4)
 	}
-	if len(code) > 4 {
-		code = code[:4]
+	if r := []rune(code); len(r) > 4 {
+		code = string(r[:4])
 	}
 	fidList, _ := json.Marshal(ids)
 	form := url.Values{"schannel": {"4"}, "channel_list": {"[]"}, "period": {strconv.Itoa(period)}, "pwd": {code}, "fid_list": {string(fidList)}, "eflag_disable": {"true"}}
@@ -178,11 +190,8 @@ func CreateShareLink(client *baidu.Client, fsIDs []int64, pwd string, period int
 		link = "https://pan.baidu.com/s/" + shorturl
 	}
 	var sid int64
-	switch v := resp["shareid"].(type) {
-	case float64:
-		sid = int64(v)
-	case string:
-		sid, _ = strconv.ParseInt(v, 10, 64)
+	if v, ok := baidu.ToInt64(resp["shareid"]); ok {
+		sid = v
 	}
 	return ShareLink{Link: link, ShortURL: shorturl, ShareID: sid, Pwd: code, ExpiredType: period}, nil
 }
@@ -253,7 +262,10 @@ func TransferShare(client *baidu.Client, shareID, fromUK int64, fsIDs []int64, d
 	if destDir == "" {
 		destDir = "/deadseed_rescue"
 	}
-	qs := url.Values{"shareid": {strconv.FormatInt(shareID, 10)}, "from": {strconv.FormatInt(fromUK, 10)}, "ondup": {"overwrite"}, "async": {"1"}, "channel": {"chunlei"}, "web": {"1"}, "clienttype": {"0"}}
+	qs := url.Values{"shareid": {strconv.FormatInt(shareID, 10)}, "from": {strconv.FormatInt(fromUK, 10)}, "ondup": {"overwrite"}, "async": {"1"}, "channel": {"chunlei"}, "web": {"1"}, "clienttype": {"0"}, "app_id": {"250528"}}
+	if tok, terr := client.GetBDSToken(); terr == nil && tok != "" {
+		qs.Set("bdstoken", tok)
+	}
 	idJSON, _ := json.Marshal(ids)
 	form := url.Values{"fsidlist": {string(idJSON)}, "path": {baidu.NormalizeRemotePath(destDir)}}
 	ref := "https://pan.baidu.com/"
@@ -320,6 +332,9 @@ func LoadEntriesFromJSONL(path string) ([]DistributionEntry, error) {
 func strOr(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 func intOr(m map[string]any, k string) int64  { n, _ := toInt(m[k]); return n }
 func toInt(v any) (int64, bool) {
+	if n, ok := baidu.ToInt64(v); ok {
+		return n, true
+	}
 	switch x := v.(type) {
 	case float64:
 		return int64(x), true

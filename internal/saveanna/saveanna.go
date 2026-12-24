@@ -26,17 +26,17 @@ const (
 
 // Known frontend JS modules and data routes on 101.saveanna.ru (verified read-only).
 type AssetMap struct {
-	BaseURL        string `json:"base_url"`
-	AppJS          string `json:"app_js"`
-	SeedMapJS      string `json:"seed_map_js"`
-	SeedTorrentJS  string `json:"seed_torrent_js"`
-	SeedBookJS     string `json:"seed_book_js"`
-	MapDataJSON    string `json:"map_data_json"`
-	RegisterPath   string `json:"register_path"`
-	LoginPath      string `json:"login_path"`
-	MySharesPath   string `json:"my_shares_path"`
-	IssuePath      string `json:"issue_path"`
-	DefaultPanDir  string `json:"default_pan_dir"`
+	BaseURL       string `json:"base_url"`
+	AppJS         string `json:"app_js"`
+	SeedMapJS     string `json:"seed_map_js"`
+	SeedTorrentJS string `json:"seed_torrent_js"`
+	SeedBookJS    string `json:"seed_book_js"`
+	MapDataJSON   string `json:"map_data_json"`
+	RegisterPath  string `json:"register_path"`
+	LoginPath     string `json:"login_path"`
+	MySharesPath  string `json:"my_shares_path"`
+	IssuePath     string `json:"issue_path"`
+	DefaultPanDir string `json:"default_pan_dir"`
 }
 
 func DefaultAssets(baseURL string) AssetMap {
@@ -104,11 +104,12 @@ type ShareSubmission struct {
 }
 
 type SubmitResult struct {
-	Endpoint string `json:"endpoint"`
-	Status   int    `json:"status"`
-	Success  bool   `json:"success"`
-	Pending  bool   `json:"pending"`
-	Message  string `json:"message"`
+	Endpoint  string `json:"endpoint"`
+	Status    int    `json:"status"`
+	Success   bool   `json:"success"`
+	Pending   bool   `json:"pending"`
+	Message   string `json:"message"`
+	FinalPath string `json:"final_path,omitempty"`
 }
 
 type RegisterResult struct {
@@ -149,7 +150,7 @@ func (c *Client) SetHTTPClient(hc *http.Client) {
 func (c *Client) Register(next string) (RegisterResult, error) {
 	form := url.Values{}
 	form.Set("next", next)
-	body, status, err := c.postForm("/account/register", form, c.BaseURL+"/account/")
+	body, status, _, err := c.postForm("/account/register", form, c.BaseURL+"/account/")
 	if err != nil {
 		return RegisterResult{}, err
 	}
@@ -169,7 +170,7 @@ func (c *Client) Login(key, next string) (int, error) {
 	form := url.Values{}
 	form.Set("key", k)
 	form.Set("next", next)
-	body, status, err := c.postForm("/account/", form, c.BaseURL+"/account/")
+	body, status, _, err := c.postForm("/account/", form, c.BaseURL+"/account/")
 	if err != nil {
 		return status, err
 	}
@@ -276,11 +277,11 @@ func (c *Client) SubmitTorrentShare(btih string, sub ShareSubmission) (SubmitRes
 	}
 	ep := fmt.Sprintf("/map/torrent/%s/", url.PathEscape(h))
 	form := buildShareForm(sub, false)
-	body, status, err := c.postForm(ep, form, c.BaseURL+ep)
+	body, status, finalPath, err := c.postForm(ep, form, c.BaseURL+ep)
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	return classifySubmitResponse(c.BaseURL+ep, status, body), nil
+	return classifySubmitResponseFull(c.BaseURL+ep, status, body, finalPath), nil
 }
 
 // SubmitBookShare submits Form B: POST /map/book-shares/<md5> (leaving honeypot `website` empty).
@@ -294,11 +295,11 @@ func (c *Client) SubmitBookShare(md5Hex string, sub ShareSubmission) (SubmitResu
 	}
 	ep := fmt.Sprintf("/map/book-shares/%s", url.PathEscape(m))
 	form := buildShareForm(sub, true)
-	body, status, err := c.postForm(ep, form, c.BaseURL+"/md5/"+m)
+	body, status, finalPath, err := c.postForm(ep, form, c.BaseURL+"/md5/"+m)
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	return classifySubmitResponse(c.BaseURL+ep, status, body), nil
+	return classifySubmitResponseFull(c.BaseURL+ep, status, body, finalPath), nil
 }
 
 // FormatNote builds a concise <=500 char note suitable for 101.saveanna.ru (no separate pwd field).
@@ -374,10 +375,10 @@ func (c *Client) getText(path string) (string, int, error) {
 	return string(b), resp.StatusCode, nil
 }
 
-func (c *Client) postForm(path string, form url.Values, referer string) (string, int, error) {
+func (c *Client) postForm(path string, form url.Values, referer string) (string, int, string, error) {
 	req, err := http.NewRequest(http.MethodPost, c.BaseURL+path, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", 0, err
+		return "", 0, path, err
 	}
 	req.Header.Set("User-Agent", "deadseed-rescue-go/0.2")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -386,14 +387,18 @@ func (c *Client) postForm(path string, form url.Values, referer string) (string,
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", 0, err
+		return "", 0, path, err
 	}
 	defer resp.Body.Close()
+	finalPath := path
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Path != "" {
+		finalPath = resp.Request.URL.Path
+	}
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", resp.StatusCode, err
+		return "", resp.StatusCode, finalPath, err
 	}
-	return string(b), resp.StatusCode, nil
+	return string(b), resp.StatusCode, finalPath, nil
 }
 
 var (
@@ -418,12 +423,17 @@ func ParseShareCardsHTML(pageHTML string) []ShareCard {
 		if i+1 < len(locs) {
 			end = locs[i+1][0]
 		}
+		if i+1 == len(locs) {
+			if idx := strings.Index(strings.ToLower(pageHTML[loc[1]:]), "</body>"); idx >= 0 {
+				end = loc[1] + idx
+			}
+		}
 		block := pageHTML[loc[1]:end]
 		u := ""
-		if um := reCardURL.FindStringSubmatch(block); len(um) > 1 {
-			u = html.UnescapeString(um[1])
-		} else if pm := rePanURL.FindString(block); pm != "" {
+		if pm := rePanURL.FindString(block); pm != "" {
 			u = html.UnescapeString(pm)
+		} else if um := reCardURL.FindStringSubmatch(block); len(um) > 1 {
+			u = html.UnescapeString(um[1])
 		}
 		if u == "" || seen[u] {
 			continue
@@ -467,19 +477,34 @@ func extractSecretKey(body string) string {
 }
 
 func classifySubmitResponse(endpoint string, status int, body string) SubmitResult {
+	return classifySubmitResponseFull(endpoint, status, body, "")
+}
+func classifySubmitResponseFull(endpoint string, status int, body string, finalPath string) SubmitResult {
+	res := SubmitResult{Endpoint: endpoint, Status: status, FinalPath: finalPath}
 	if m := reErrBlock.FindStringSubmatch(body); len(m) > 1 {
-		msg := strings.TrimSpace(html.UnescapeString(reTagStrip.ReplaceAllString(m[1], " ")))
-		return SubmitResult{Endpoint: endpoint, Status: status, Success: false, Message: msg}
+		res.Message = strings.TrimSpace(html.UnescapeString(reTagStrip.ReplaceAllString(m[1], " ")))
+		return res
 	}
 	if m := reOkBlock.FindStringSubmatch(body); len(m) > 1 {
-		msg := strings.TrimSpace(html.UnescapeString(reTagStrip.ReplaceAllString(m[1], " ")))
-		return SubmitResult{Endpoint: endpoint, Status: status, Success: true, Pending: true, Message: msg}
+		res.Success = true
+		res.Pending = true
+		res.Message = strings.TrimSpace(html.UnescapeString(reTagStrip.ReplaceAllString(m[1], " ")))
+		return res
+	}
+	// Redirected away from submission path (e.g. to login) without explicit
+	// success block: do not claim success.
+	if finalPath != "" {
+		if eu, err := url.Parse(endpoint); err == nil && eu.Path != "" && finalPath != eu.Path {
+			res.Message = fmt.Sprintf("redirected to %s (HTTP %d)", finalPath, status)
+			return res
+		}
 	}
 	ok := status >= 200 && status < 400
-	pending := ok && (strings.Contains(body, "审核") || strings.Contains(body, "pending"))
-	msg := fmt.Sprintf("HTTP %d", status)
-	if pending {
-		msg = "已提交，等待管理员审核"
+	res.Success = ok
+	res.Pending = ok && (strings.Contains(body, "审核") || strings.Contains(body, "pending"))
+	res.Message = fmt.Sprintf("HTTP %d", status)
+	if res.Pending {
+		res.Message = "已提交，等待管理员审核"
 	}
-	return SubmitResult{Endpoint: endpoint, Status: status, Success: ok, Pending: pending, Message: msg}
+	return res
 }

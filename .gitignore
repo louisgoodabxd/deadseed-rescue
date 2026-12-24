@@ -16,3 +16,10 @@ candidates*.json
 results*.json
 .env
 .deadseed*
+manifest*.json
+*manifest*.json
+config*.json
+*cookie*.txt
+bduss*.txt
+stoken*.txt
+*.part

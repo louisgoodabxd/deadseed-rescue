@@ -124,3 +124,31 @@ func TestGetBDSTokenAndDlinkRiskError(t *testing.T) {
 		t.Fatalf("expected risk error 31326, got %v", err)
 	}
 }
+
+func TestRequestJSONUseNumberPrecision(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"errno":0,"uk":9223372036854775806,"share_id":1234567890123456789,"fs_id":9223372036854775807}`))
+	}))
+	defer srv.Close()
+	c := New("testbduss", "tok")
+	c.SetBaseURLForTest(srv.URL)
+	m, err := c.RequestJSON("GET", "/api/user/getinfo", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := m["uk"].(json.Number); !ok || n.String() != "9223372036854775806" {
+		t.Fatalf("uk type %T %v", m["uk"], m["uk"])
+	}
+	if v, ok := ToInt64(m["fs_id"]); !ok || v != 9223372036854775807 {
+		t.Fatalf("fs_id %d %v", v, ok)
+	}
+	if v, ok := ToInt64(m["share_id"]); !ok || v != 1234567890123456789 {
+		t.Fatalf("share_id %d", v)
+	}
+	// InvalidateBDSToken clears cache
+	c.bdsToken = "old"
+	c.InvalidateBDSToken()
+	if c.bdsToken != "" {
+		t.Fatal("invalidate")
+	}
+}

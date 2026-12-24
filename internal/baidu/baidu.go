@@ -1,6 +1,7 @@
 package baidu
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/base64"
@@ -256,7 +257,9 @@ func (c *Client) RequestJSON(method, rawURL string, form url.Values, extraHeader
 				lastErr = rerr
 			} else {
 				var m2 map[string]any
-				if jerr := json.Unmarshal(payload, &m2); jerr != nil {
+				dec := json.NewDecoder(bytes.NewReader(payload))
+				dec.UseNumber()
+				if jerr := dec.Decode(&m2); jerr != nil {
 					lastErr = jerr
 				} else {
 					return m2, nil
@@ -269,6 +272,10 @@ func (c *Client) RequestJSON(method, rawURL string, form url.Values, extraHeader
 	}
 	return nil, newErr("Baidu HTTP request failed after retries: %v", lastErr)
 }
+
+// ToInt64 converts JSON-decoded numeric values (including json.Number from
+// RequestJSON's UseNumber decoding) to int64 without float64 precision loss.
+func ToInt64(v any) (int64, bool) { return toInt64(v) }
 func toInt64(v any) (int64, bool) {
 	switch x := v.(type) {
 	case float64:
@@ -436,6 +443,14 @@ func (c *Client) DeleteFiles(paths []string) error {
 	_, err := c.RequestJSON("POST", "https://pan.baidu.com/api/filemanager?opera=delete&async=2&onnest=fail", url.Values{"filelist": {string(fl)}}, map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
 	return err
 }
+
+// InvalidateBDSToken clears the cached bdstoken so the next GetBDSToken
+// refetches it (e.g. after an auth-expired errno -6/112 response).
+func (c *Client) InvalidateBDSToken() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bdsToken = ""
+}
 func (c *Client) GetBDSToken() (string, error) {
 	c.mu.Lock()
 	if c.bdsToken != "" {
@@ -447,9 +462,11 @@ func (c *Client) GetBDSToken() (string, error) {
 	u := `https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22bdstoken%22%5D&channel=chunlei&web=1&clienttype=0&app_id=250528`
 	d, err := c.RequestJSON("GET", u, nil, map[string]string{"Referer": "https://pan.baidu.com/disk/main"})
 	if err != nil {
+		c.InvalidateBDSToken()
 		return "", err
 	}
 	if errno, ok := firstInt64(d, "errno"); ok && errno != 0 {
+		c.InvalidateBDSToken()
 		return "", newErr("gettemplatevariable failed: errno=%d %s", errno, firstStr(d, "errmsg"))
 	}
 	if res, ok := d["result"].(map[string]any); ok {
@@ -545,6 +562,9 @@ func (c *Client) DownloadToFile(remotePath, destPath string, fsID int64, pcsgoBi
 			}
 			// Preserve required UA across CDN redirects (files > ~20MB fail without it).
 			next.Header.Set("User-Agent", PanDLUA)
+			if len(via) > 0 && next.URL.Host != via[0].URL.Host {
+				next.Header.Del("Cookie")
+			}
 			return nil
 		},
 	}

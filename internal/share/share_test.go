@@ -125,3 +125,48 @@ func TestShareErrorClassificationAndBDSToken(t *testing.T) {
 		t.Fatalf("ShareError classifiers failed")
 	}
 }
+
+func TestTransferShareBDSTokenAndAppID(t *testing.T) {
+	var gotTok, gotApp string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/gettemplatevariable":
+			_, _ = w.Write([]byte(`{"errno":0,"result":{"bdstoken":"tok999"}}`))
+		case "/share/transfer":
+			gotTok = r.URL.Query().Get("bdstoken")
+			gotApp = r.URL.Query().Get("app_id")
+			_, _ = w.Write([]byte(`{"errno":0}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := baidu.New("testbduss", "tok")
+	c.SetBaseURLForTest(srv.URL)
+	if _, err := TransferShare(c, 77, 999, []int64{1}, "/dest", "rs", "1xyz"); err != nil {
+		t.Fatal(err)
+	}
+	if gotTok != "tok999" || gotApp != "250528" {
+		t.Fatalf("bdstoken=%q app_id=%q", gotTok, gotApp)
+	}
+	if !isZeroErrno(map[string]any{"errno": json.Number("0")}) || errnoInt(map[string]any{"errno": json.Number("115")}) != 115 {
+		t.Fatal("json.Number errno")
+	}
+	// rune-safe pwd truncation in CreateShareLink: multibyte pwd truncated to 4 runes without panic
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if strings.Contains(r.URL.Path, "/share/set") {
+			if p := r.Form.Get("pwd"); len([]rune(p)) != 4 {
+				t.Errorf("pwd runes %q", p)
+			}
+		}
+		_, _ = w.Write([]byte(`{"errno":0,"link":"https://pan.baidu.com/s/1x","shareid":9223372036854775806}`))
+	}))
+	defer srv2.Close()
+	c2 := baidu.New("testbduss", "tok")
+	c2.SetBaseURLForTest(srv2.URL)
+	link, err := CreateShareLink(c2, []int64{1}, "éééééé", 0, "")
+	if err != nil || link.ShareID != 9223372036854775806 {
+		t.Fatalf("%+v %v", link, err)
+	}
+}

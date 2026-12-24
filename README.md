@@ -48,14 +48,22 @@
 .\deadseed-rescue-go.exe saveanna-submit --btih <40位BTIH> --share-url "https://pan.baidu.com/s/1xxx" --pwd abcd
 
 # 双模式批量救援（mode=seed 或 mode=share）
-.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt rescue --mode=share --manifest candidates.json --share-manifest out.deadseed.json --submit-site
-.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt rescue --mode=seed --manifest candidates.json --replace --recheck --torrent-dir BT_backup
+.\deadseed-rescue-go.exe rescue --cookie-file baidu_cookie.txt --mode=share --manifest candidates.json --share-manifest out.deadseed.json --submit-site
+.\deadseed-rescue-go.exe rescue --cookie-file baidu_cookie.txt --mode=seed --manifest candidates.json --replace --recheck --torrent-dir BT_backup
 
 # 百度网盘离线下载 API（cloud_dl）
-.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-add --url "magnet:?xt=urn:btih:..." --save-dir /deadseed_rescue
-.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-list
-.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-query --ids 12345
-.\deadseed-rescue-go.exe --cookie-file baidu_cookie.txt offline-cancel --id 12345
+.\deadseed-rescue-go.exe offline-add --cookie-file baidu_cookie.txt --url "magnet:?xt=urn:btih:..." --save-dir /deadseed_rescue
+.\deadseed-rescue-go.exe offline-list --cookie-file baidu_cookie.txt
+.\deadseed-rescue-go.exe offline-query --cookie-file baidu_cookie.txt --ids 12345
+.\deadseed-rescue-go.exe offline-cancel --cookie-file baidu_cookie.txt --id 12345
+
+# 其他真实命令（注意：--cookie-file 必须放在子命令之后）
+.\deadseed-rescue-go.exe login-check --cookie-file baidu_cookie.txt
+.\deadseed-rescue-go.exe scan --qb-url http://127.0.0.1:8080
+.\deadseed-rescue-go.exe probe --cookie-file baidu_cookie.txt --manifest candidates.json
+.\deadseed-rescue-go.exe export-share --cookie-file baidu_cookie.txt --fs-ids 12345
+.\deadseed-rescue-go.exe import-share --cookie-file baidu_cookie.txt --url "https://pan.baidu.com/s/1xxx" --pwd abcd
+.\deadseed-rescue-go.exe verify backup.torrent D:\BT
 
 # 启动内置本地 Web UI（默认 http://127.0.0.1:18920）
 .\deadseed-rescue-go.exe ui
