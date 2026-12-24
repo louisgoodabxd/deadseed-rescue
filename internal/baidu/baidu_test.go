@@ -1,0 +1,97 @@
+package baidu
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBlockSizeAndDummy(t *testing.T) {
+	if BlockSizeFor(1<<30) != 4<<20 {
+		t.Fatal("small block")
+	}
+	if BlockSizeFor(9<<30) != 16<<20 {
+		t.Fatal("mid block")
+	}
+	if BlockSizeFor(33<<30) != 64<<20 {
+		t.Fatal("large block")
+	}
+	if len(DummyBlockList(1)) != 1 || len(DummyBlockList((4<<20)+1)) != 2 {
+		t.Fatal("dummy count")
+	}
+}
+func TestSeededOffsetAndFind(t *testing.T) {
+	// md5("123abc...") reference computed via same algorithm check determinism/range
+	off := SeededOffset(42, "ABCDEF", 100, 100000, ProofBytes)
+	if off < 0 || off+ProofBytes > 100000 {
+		t.Fatalf("range %d", off)
+	}
+	if SeededOffset(42, "abcdef", 100, 100000, ProofBytes) != off {
+		t.Fatal("case-insensitive md5")
+	}
+	if SeededOffset(1, "x", 1, 100, ProofBytes) != 0 {
+		t.Fatal("small file")
+	}
+	ts, off2, _, ok := FindProofTimestamp(42, "abcdef", 100000, []Span{{0, 100000}}, 20000, 3500, 100000)
+	if !ok || off2 != SeededOffset(42, "abcdef", ts, 100000, ProofBytes) {
+		t.Fatal("find full span")
+	}
+	if _, _, _, ok := FindProofTimestamp(42, "abcdef", 100, []Span{{0, 100}}, 20000, 3500, 100); !ok {
+		t.Fatal("find small")
+	}
+}
+func TestCookieAndPath(t *testing.T) {
+	b, s := ParseCookieText("Cookie: BDUSS=abc; STOKEN=xyz; foo=1")
+	if b != "abc" || s != "xyz" {
+		t.Fatalf("%q %q", b, s)
+	}
+	t.Setenv("BAIDU_BDUSS", "env-b")
+	t.Setenv("BAIDU_STOKEN", "env-s")
+	if b, s := LoadCookie(filepath.Join(t.TempDir(), "nope")); b != "env-b" || s != "env-s" {
+		t.Fatal("env priority")
+	}
+	if NormalizeRemotePath(`a\\b//c`) != "/a/b/c" {
+		t.Fatal("normalize")
+	}
+}
+func TestClientPrecreateAndAccount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Cookie"), "BDUSS=testbduss") {
+			t.Errorf("cookie missing")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/user/getinfo":
+			json.NewEncoder(w).Encode(map[string]any{"errno": 0, "uk": 12345, "uname": "tester"})
+		case "/api/precreate":
+			if err := r.ParseForm(); err != nil {
+				t.Error(err)
+			}
+			if r.Form.Get("content-md5") != "abcdef" {
+				t.Errorf("md5 form %v", r.Form)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"errno": 0, "return_type": 2, "info": map[string]any{"fs_id": 999}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := New("testbduss", "tok")
+	c.SetBaseURLForTest(srv.URL)
+	if !c.HasSToken() || c.CookieHeader() != "BDUSS=testbduss; STOKEN=tok" {
+		t.Fatal("cookie header")
+	}
+	info, err := c.VerifyAccount()
+	if err != nil || info.UK != 12345 || info.Uname != "tester" {
+		t.Fatalf("account %+v %v", info, err)
+	}
+	res, err := c.Precreate("/a/b.txt", 100000, "ABCDEF", "slicemd5", []byte("proof"), 100, nil, 3)
+	if err != nil || res.Status != "HIT" || res.FsID != 999 {
+		t.Fatalf("precreate %+v %v", res, err)
+	}
+	_ = os.Stdout
+}
