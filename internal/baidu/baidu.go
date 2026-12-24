@@ -153,6 +153,12 @@ type AccountInfo struct {
 	UK    int64
 	Uname string
 }
+type QuotaInfo struct {
+	Total  int64 `json:"total"`
+	Used   int64 `json:"used"`
+	Free   int64 `json:"free"`
+	Expire bool  `json:"expire"`
+}
 type PrecreateResult struct {
 	Status     string
 	ReturnType int
@@ -308,6 +314,23 @@ func firstStr(m map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+func (c *Client) GetQuota() (QuotaInfo, error) {
+	d, err := c.RequestJSON("GET", "https://pan.baidu.com/api/quota?checkfree=1&checkexpire=1", nil, map[string]string{"User-Agent": "netdisk;pan.baidu.com"})
+	if err != nil {
+		return QuotaInfo{}, err
+	}
+	if errno, ok := firstInt64(d, "errno"); ok && errno != 0 {
+		return QuotaInfo{}, newErr("quota failed: errno=%d %s", errno, firstStr(d, "errmsg"))
+	}
+	total, _ := firstInt64(d, "total")
+	used, _ := firstInt64(d, "used")
+	free := total - used
+	if free < 0 {
+		free = 0
+	}
+	exp, _ := d["expire"].(bool)
+	return QuotaInfo{Total: total, Used: used, Free: free, Expire: exp}, nil
 }
 func (c *Client) VerifyAccount() (AccountInfo, error) {
 	uk, uname, err := c.fetchAccount()

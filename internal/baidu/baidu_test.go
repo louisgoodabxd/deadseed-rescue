@@ -67,6 +67,8 @@ func TestClientPrecreateAndAccount(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/user/getinfo":
 			json.NewEncoder(w).Encode(map[string]any{"errno": 0, "uk": 12345, "uname": "tester"})
+		case "/api/quota":
+			json.NewEncoder(w).Encode(map[string]any{"errno": 0, "total": 8801460000000, "used": 762500000000, "expire": false})
 		case "/api/precreate":
 			if err := r.ParseForm(); err != nil {
 				t.Error(err)
@@ -88,6 +90,10 @@ func TestClientPrecreateAndAccount(t *testing.T) {
 	info, err := c.VerifyAccount()
 	if err != nil || info.UK != 12345 || info.Uname != "tester" {
 		t.Fatalf("account %+v %v", info, err)
+	}
+	q, err := c.GetQuota()
+	if err != nil || q.Total != 8801460000000 || q.Used != 762500000000 || q.Free != 8038960000000 {
+		t.Fatalf("quota %+v %v", q, err)
 	}
 	res, err := c.Precreate("/a/b.txt", 100000, "ABCDEF", "slicemd5", []byte("proof"), 100, nil, 3)
 	if err != nil || res.Status != "HIT" || res.FsID != 999 {

@@ -2,6 +2,7 @@ package share
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"deadseed-rescue/internal/baidu"
 	"encoding/json"
@@ -301,7 +302,9 @@ func LoadEntriesFromJSONL(path string) ([]DistributionEntry, error) {
 			continue
 		}
 		var rec map[string]any
-		if json.Unmarshal([]byte(line), &rec) != nil {
+		dec := json.NewDecoder(bytes.NewReader([]byte(line)))
+		dec.UseNumber()
+		if dec.Decode(&rec) != nil {
 			continue
 		}
 		st, _ := rec["status"].(string)

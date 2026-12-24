@@ -3,17 +3,12 @@ package main
 import (
 	"bufio"
 	"crypto/md5"
-	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,7 +24,7 @@ import (
 	"deadseed-rescue/internal/torrent"
 )
 
-const version = "0.3.1-go"
+const version = "0.3.2-go"
 
 func safeJoin(root, rel string) (string, error) {
 	if rel == "" || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" || (len(rel) > 1 && rel[1] == ':') {
@@ -925,219 +920,6 @@ func cmdSaveAnnaSubmit(args []string) error {
 	printJSON(res)
 	return nil
 }
-
-func validateAllowedSite(raw string, allowed []string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
-		return "", fmt.Errorf("site_url must be https URL on allowed host")
-	}
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
-		return "", fmt.Errorf("loopback site_url rejected")
-	}
-	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
-		return "", fmt.Errorf("private/loopback site_url rejected")
-	}
-	for _, a := range allowed {
-		a = strings.TrimSpace(a)
-		if aun, err := url.Parse(a); err == nil && aun.Host != "" {
-			a = aun.Hostname()
-		}
-		if strings.EqualFold(host, a) {
-			return strings.TrimRight(raw, "/"), nil
-		}
-	}
-	return "", fmt.Errorf("site_url host not in --allowed-site: %s", host)
-}
-
-func cmdWebUI(args []string) error {
-	fs := flag.NewFlagSet("ui", flag.ExitOnError)
-	addr := fs.String("addr", "127.0.0.1:18920", "Listen address")
-	allowedSite := fs.String("allowed-site", "https://101.saveanna.ru", "Comma-separated allowed https site hosts/URLs")
-	_ = fs.Parse(args)
-	allowed := strings.Split(*allowedSite, ",")
-	tokBytes := make([]byte, 32)
-	if _, err := rand.Read(tokBytes); err != nil {
-		return err
-	}
-	csrfToken := hex.EncodeToString(tokBytes)
-	checkPost := func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST only", http.StatusMethodNotAllowed)
-			return false
-		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(csrfToken)) != 1 {
-			http.Error(w, "bad CSRF token", http.StatusForbidden)
-			return false
-		}
-		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-			http.Error(w, "Content-Type must be application/json", http.StatusBadRequest)
-			return false
-		}
-		if origin := r.Header.Get("Origin"); origin != "" {
-			if ou, err := url.Parse(origin); err != nil || !strings.EqualFold(ou.Host, r.Host) {
-				http.Error(w, "bad Origin", http.StatusForbidden)
-				return false
-			}
-		}
-		return true
-	}
-	if host, _, err := net.SplitHostPort(*addr); err == nil {
-		isLoop := host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			isLoop = true
-		}
-		if !isLoop {
-			fmt.Fprintf(os.Stderr, "SECURITY WARNING: --addr %s is not loopback; WebUI (with CSRF token) will be network-accessible.\n", *addr)
-		}
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, strings.ReplaceAll(webUIHTML, "__CSRF_TOKEN__", csrfToken))
-	})
-	mux.HandleFunc("/api/assets", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		siteRaw := r.URL.Query().Get("site")
-		if siteRaw == "" {
-			siteRaw = strings.TrimSpace(allowed[0])
-		}
-		site, verr := validateAllowedSite(siteRaw, allowed)
-		if verr != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": verr.Error()})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(saveanna.DefaultAssets(site))
-	})
-	mux.HandleFunc("/api/saveanna/register", func(w http.ResponseWriter, r *http.Request) {
-		if !checkPost(w, r) {
-			return
-		}
-		var req struct {
-			SiteURL string `json:"site_url"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		site, verr := validateAllowedSite(req.SiteURL, allowed)
-		if verr != nil {
-			http.Error(w, verr.Error(), http.StatusBadRequest)
-			return
-		}
-		sa := saveanna.New(site)
-		res, err := sa.Register("")
-		w.Header().Set("Content-Type", "application/json")
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(res)
-	})
-	mux.HandleFunc("/api/saveanna/submit", func(w http.ResponseWriter, r *http.Request) {
-		if !checkPost(w, r) {
-			return
-		}
-		var req struct {
-			SiteURL  string `json:"site_url"`
-			Key      string `json:"key"`
-			BTIH     string `json:"btih"`
-			ShareURL string `json:"share_url"`
-			Pwd      string `json:"pwd"`
-			PanDir   string `json:"pan_dir"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		site, verr := validateAllowedSite(req.SiteURL, allowed)
-		if verr != nil {
-			http.Error(w, verr.Error(), http.StatusBadRequest)
-			return
-		}
-		sa := saveanna.New(site)
-		if req.Key != "" {
-			if _, err := sa.Login(req.Key, ""); err != nil {
-				w.WriteHeader(http.StatusUnauthorized)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-				return
-			}
-		}
-		res, err := sa.SubmitTorrentShare(req.BTIH, saveanna.ShareSubmission{
-			ShareURL: req.ShareURL,
-			Note:     saveanna.FormatNote(req.Pwd, req.BTIH, "", req.PanDir),
-		})
-		w.Header().Set("Content-Type", "application/json")
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(res)
-	})
-	mux.HandleFunc("/api/saveanna/fetch", func(w http.ResponseWriter, r *http.Request) {
-		if !checkPost(w, r) {
-			return
-		}
-		var req struct {
-			SiteURL string `json:"site_url"`
-			BTIH    string `json:"btih"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		site, verr := validateAllowedSite(req.SiteURL, allowed)
-		if verr != nil {
-			http.Error(w, verr.Error(), http.StatusBadRequest)
-			return
-		}
-		sa := saveanna.New(site)
-		cards, _, err := sa.FetchTorrentShares(req.BTIH)
-		w.Header().Set("Content-Type", "application/json")
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(cards)
-	})
-	fmt.Printf("Deadseed Rescue Go Web UI listening on http://%s\n", *addr)
-	return http.ListenAndServe(*addr, mux)
-}
-
-const webUIHTML = `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>Deadseed Rescue Go · 101.saveanna.ru</title>
-<style>
-body{font-family:system-ui,sans-serif;max-width:900px;margin:24px auto;padding:0 16px;background:#f8fafc;color:#0f172a}
-.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin-bottom:14px}
-button{background:#1d4ed8;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
-button.alt{background:#475569}
-input{padding:7px;border:1px solid #cbd5e1;border-radius:6px;width:100%;box-sizing:border-box;margin:4px 0 8px}
-pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto;font-size:12px}
-.row{display:flex;gap:8px}.row>*{flex:1}
-</style></head><body>
-<h2>Deadseed Rescue Go（双模式 + 101.saveanna.ru）</h2>
-<div class="card"><b>1. 站点与路径配置</b>
-<input id="site" value="https://101.saveanna.ru" placeholder="站点地址">
-<input id="pandir" value="/deadseed_rescue" placeholder="百度网盘约定目录">
-<div class="row"><button onclick="loadAssets()">查看 JS / 接口位置</button><button class="alt" onclick="reg()">注册获取站点密钥</button></div>
-<input id="key" type="password" placeholder="站点密钥 (可选，匿名也可提交)"></div>
-<div class="card"><b>2. 选择运行模式</b>
-<div class="row"><button onclick="setMode('seed')">模式一：获取网盘链接 → 下载校验做种</button><button class="alt" onclick="setMode('share')">模式二：纯分发百度网盘链接</button></div>
-<p id="modeDesc">当前：模式一（读取已通过分享链接 → 转存/客户端 UI 下载 → SHA1 校验做种）</p></div>
-<div class="card"><b>3. SaveAnna 种子 BTIH 联动</b>
-<input id="btih" placeholder="种子 40 位 BTIH">
-<input id="shareurl" placeholder="模式二：百度网盘分享链接 https://pan.baidu.com/s/...">
-<input id="pwd" placeholder="模式二：4 位提取码（自动写入 note）">
-<div class="row"><button onclick="fetchShares()">查询已通过链接（模式一）</button><button class="alt" onclick="submitShare()">提交分享链接（模式二）</button></div></div>
-<pre id="out">就绪。</pre>
-<script>
-let mode='seed';const CSRF='__CSRF_TOKEN__';const csrfH=()=>({'Content-Type':'application/json','X-CSRF-Token':CSRF});
-const out=v=>document.getElementById('out').textContent=typeof v==='string'?v:JSON.stringify(v,null,2);
-function setMode(m){mode=m;document.getElementById('modeDesc').textContent=m==='seed'?'当前：模式一（读取分享链接 → 转存/客户端 UI 下载 → SHA1 校验做种）':'当前：模式二（秒传生成分享链接 → 提交到 101.saveanna.ru 替代做种）';}
-async function loadAssets(){out(await (await fetch('/api/assets?site='+encodeURIComponent(site.value))).json());}
-async function reg(){const r=await fetch('/api/saveanna/register',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:site.value})});const j=await r.json();if(j.key)key.value=j.key;out(j);}
-async function fetchShares(){const r=await fetch('/api/saveanna/fetch',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:site.value,btih:btih.value})});out(await r.json());}
-async function submitShare(){const r=await fetch('/api/saveanna/submit',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:site.value,key:key.value,btih:btih.value,share_url:shareurl.value,pwd:pwd.value,pan_dir:pandir.value})});out(await r.json());}
-</script></body></html>`
 
 func loadDoneKeys(path string) map[string]bool {
 	done := map[string]bool{}

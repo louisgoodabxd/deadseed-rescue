@@ -209,13 +209,25 @@
 
 ## 8. 网页操作界面
 
-不想记命令时，可以启动本地网页界面，然后用浏览器打开 `http://127.0.0.1:18920`：
+不想记命令时，可以启动网页控制台，然后用浏览器打开 `http://127.0.0.1:18920`：
 
 ```powershell
-.\deadseed-rescue-go.exe ui
+.\deadseed-rescue-go.exe ui `
+  --cookie-file baidu_cookie.txt `
+  --manifest candidates.json `
+  --data-root D:\BTData `
+  --save-dir /deadseed_rescue `
+  --state state/probe.jsonl `
+  --delay 800ms
 ```
 
-可以在网页里直接切换**模式一 / 模式二**、注册获取站点密钥、查询已通过的百度网盘链接或提交新的分享链接。
+需要从局域网访问时，加上 `--addr 0.0.0.0:18920`。
+
+网页端支持：
+- **秒传命中控制台**：启动 / 断点续传 / 停止任务（可调 `limit`、`delay` 与网盘保存目录），实时查看进度条、HIT/MISS/ERROR/SKIP、命中率、入盘容量、涉及种子数、速度与 ETA、错误汇总、记录筛选搜索与运行日志尾，并自动接管已在运行的任务。
+- **百度账号与空间状态**：顶部显示当前账号及剩余/总容量。
+- **生成分享链接**：从 `state/probe.jsonl` 命中记录导出 `.deadseed.json` 清单或生成百度分享链接，并可一键填入 `101.saveanna.ru` 提交框。
+- **101.saveanna.ru 联动**：注册获取站点密钥、查询已通过的百度网盘链接、提交新的分享链接。
 
 ---
 

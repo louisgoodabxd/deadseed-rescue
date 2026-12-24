@@ -30,7 +30,9 @@ func (e *CloudDLError) Error() string {
 	return fmt.Sprintf("cloud_dl failed (code=%d): %s", e.Code, e.Msg)
 }
 
-func (e *CloudDLError) IsQuotaLimit() bool  { return e.Code == 36021 || e.Code == 36023 || e.Code == 36013 || e.Code == 36022 }
+func (e *CloudDLError) IsQuotaLimit() bool {
+	return e.Code == 36021 || e.Code == 36023 || e.Code == 36013 || e.Code == 36022
+}
 func (e *CloudDLError) IsDeadSource() bool  { return e.Code == 36028 || e.Code == 36020 }
 func (e *CloudDLError) IsBanned() bool      { return e.Code == 36032 }
 func (e *CloudDLError) IsAuthExpired() bool { return e.Code == -6 }
