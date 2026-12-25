@@ -68,15 +68,18 @@ func (c *Client) Login() error {
 		c.setLoggedIn(true)
 		return nil
 	}
-	text, err := c.postForm("/api/v2/auth/login", url.Values{"username": {c.Username}, "password": {c.Password}}, false)
+	status, text, err := c.postFormWithStatus("/api/v2/auth/login", url.Values{"username": {c.Username}, "password": {c.Password}}, false)
 	if err != nil {
 		return qerr("failed to connect to qBittorrent at %s: %v", c.BaseURL, err)
 	}
-	if strings.TrimSpace(text) != "Ok." {
-		return qerr("qBittorrent login rejected: %q", text)
+	trimmed := strings.TrimSpace(text)
+	// qBittorrent >= v5.2 returns HTTP 204 No Content (empty body) with QBT_SID_<port> cookie;
+	// older versions return HTTP 200 with "Ok.".
+	if status == http.StatusNoContent || (status == http.StatusOK && (trimmed == "Ok." || trimmed == "Ok")) {
+		c.setLoggedIn(true)
+		return nil
 	}
-	c.setLoggedIn(true)
-	return nil
+	return qerr("qBittorrent login rejected (HTTP %d): %q", status, text)
 }
 func (c *Client) ensureLogin() error {
 	c.mu.Lock()
@@ -102,19 +105,23 @@ func (c *Client) client() *http.Client {
 	return c.http
 }
 func (c *Client) do(req *http.Request) (string, error) {
+	_, text, err := c.doWithStatus(req)
+	return text, err
+}
+func (c *Client) doWithStatus(req *http.Request) (int, string, error) {
 	resp, err := c.client().Do(req)
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
-		return "", err
+		return resp.StatusCode, "", err
 	}
 	if resp.StatusCode/100 != 2 {
-		return "", qerr("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return resp.StatusCode, "", qerr("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	return string(b), nil
+	return resp.StatusCode, string(b), nil
 }
 func (c *Client) getRaw(path string) (string, error) {
 	if err := c.ensureLogin(); err != nil {
@@ -128,18 +135,22 @@ func (c *Client) getRaw(path string) (string, error) {
 	return c.do(req)
 }
 func (c *Client) postForm(path string, form url.Values, ensure bool) (string, error) {
+	_, text, err := c.postFormWithStatus(path, form, ensure)
+	return text, err
+}
+func (c *Client) postFormWithStatus(path string, form url.Values, ensure bool) (int, string, error) {
 	if ensure {
 		if err := c.ensureLogin(); err != nil {
-			return "", err
+			return 0, "", err
 		}
 	}
 	req, err := http.NewRequest(http.MethodPost, c.BaseURL+path, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Referer", c.BaseURL)
-	return c.do(req)
+	return c.doWithStatus(req)
 }
 func (c *Client) getJSON(path string, out any) error {
 	text, err := c.getRaw(path)
@@ -159,6 +170,7 @@ func (c *Client) Version() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("Referer", c.BaseURL)
 	text, err := c.do(req)
 	if err != nil {
 		return "", err

@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 	"bufio"
@@ -24,7 +24,7 @@ import (
 	"deadseed-rescue/internal/torrent"
 )
 
-const version = "0.3.5-go"
+const version = "0.3.6-go"
 
 func safeJoin(root, rel string) (string, error) {
 	if rel == "" || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" || (len(rel) > 1 && rel[1] == ':') {

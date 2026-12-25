@@ -103,3 +103,55 @@ func TestLoginRejected(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestLoginV52NoContentAndCookie(t *testing.T) {
+	var sawCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			if r.Header.Get("Referer") == "" {
+				t.Error("expected Referer header on login")
+			}
+			http.SetCookie(w, &http.Cookie{Name: "QBT_SID_8080", Value: "v52-sid", Path: "/"})
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v2/app/version":
+			if ck, err := r.Cookie("QBT_SID_8080"); err == nil {
+				sawCookie = ck.Value
+			}
+			_, _ = w.Write([]byte("5.2.1\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "u", "p")
+	if err := c.Login(); err != nil {
+		t.Fatalf("expected HTTP 204 login to succeed, got %v", err)
+	}
+	v, err := c.Version()
+	if err != nil || v != "5.2.1" {
+		t.Fatalf("version=%q err=%v", v, err)
+	}
+	if sawCookie != "v52-sid" {
+		t.Fatalf("expected QBT_SID_8080 cookie to be sent, got %q", sawCookie)
+	}
+}
+
+func TestLoginV52UnauthorizedAndEmpty200(t *testing.T) {
+	srv401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv401.Close()
+	if err := New(srv401.URL, "u", "bad").Login(); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("expected HTTP 401 error, got %v", err)
+	}
+
+	srvEmpty200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvEmpty200.Close()
+	if err := New(srvEmpty200.URL, "u", "p").Login(); err == nil || !strings.Contains(err.Error(), "HTTP 200") {
+		t.Fatalf("expected empty 200 to be rejected, got %v", err)
+	}
+}
