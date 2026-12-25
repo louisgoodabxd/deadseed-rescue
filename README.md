@@ -35,13 +35,29 @@
 
 ## 2. 登录百度网盘
 
+### 方式一：网页向导自动登录（桌面端推荐）
+
+直接启动网页界面并访问 `http://127.0.0.1:18920`：
+
+```powershell
+.\deadseed-rescue-go.exe ui
+```
+
+首次运行会自动打开**「设置向导」第 1 步**，点击 **「自动打开 Edge / Chrome 登录百度网盘」**：
+- 会弹出一个**完全独立**的临时浏览器窗口打开 `https://pan.baidu.com/`（不影响你的日常浏览器数据）。
+- 在窗口里使用扫码、短信或密码完成登录，程序会自动提取 `.baidu.com` 的 `BDUSS` 与 `pan.baidu.com` 域名下的 `STOKEN`，实时校验账号和空间后以 `0600` 权限保存到 `baidu_cookie.txt`，并自动关闭临时窗口。
+- 仅在通过本机回环地址（`127.0.0.1` / `localhost`）打开网页时启用自动弹窗；无头 NAS 请使用下面的方式二。
+
+### 方式二：手动配置 Cookie（无头 NAS / 兜底）
+
 1. 在浏览器打开并登录 [百度网盘网页版](https://pan.baidu.com/)。
-2. 在程序同目录新建 `baidu_cookie.txt`，填入包含 `BDUSS` 和 `STOKEN` 的 Cookie：
+2. 按 `F12` 打开开发者工具，从 `pan.baidu.com` 的请求头或 `Application → Cookies` 中复制 `BDUSS` 和 `STOKEN`（**注意：`STOKEN` 必须在 `pan.baidu.com` 页面下获取**，不要误用 `passport.baidu.com` 的 `STOKEN`）。
+3. 在程序同目录新建 `baidu_cookie.txt`（也可在网页向导中粘贴并一键校验保存）：
    ```text
    BDUSS=你的BDUSS; STOKEN=你的STOKEN
    ```
-   也可以通过环境变量 `BAIDU_BDUSS` 和 `BAIDU_STOKEN` 传入。
-3. 验证登录是否有效：
+   同样支持通过环境变量 `BAIDU_BDUSS` 和 `BAIDU_STOKEN` 传入。
+4. 验证登录是否有效：
    ```powershell
    .\deadseed-rescue-go.exe login-check --cookie-file baidu_cookie.txt
    ```
@@ -71,41 +87,62 @@
 - `--min-size`：最小文件字节数，默认 `262144`（256 KiB）；`--max-size`：最大字节数，`0` 不限
 - `--workers`：并发数，默认 `8`
 
-### 第二步：先测命中率（可选，不下载）
+### 第二步：先做全量秒传命中（推荐，不下载、可断点续传）
 
 ```powershell
 .\deadseed-rescue-go.exe probe `
   --cookie-file baidu_cookie.txt `
   --manifest candidates.json `
+  --data-root D:\BTData `
+  --save-dir /deadseed_rescue `
   --state state/probe.jsonl `
-  --limit 50
+  --delay 800ms
 ```
 
-`--state` 会记录进度，中断后重跑同一条命令自动跳过已完成项。
+所有命中的文件会立刻通过百度秒传保存到你的网盘 `/deadseed_rescue/<md5>` 目录，不占用本地下载带宽也不修改原文件；`--state` 会记录进度，中断后重跑同一条命令自动续传（先试跑可加 `--limit 50`）。
 
-### 第三步：秒传命中 → 下载 → 校验 → 回写做种
+### 第三步：下载 → 三重流式校验 → 备份原子替换 → 回写做种
+
+如果已经通过上面的 `probe` 把命中文件存进了网盘，推荐加上 **`--skip-precreate`** 和 **`--pcsgo-bin`**（跳过重复秒传，用 `BaiduPCS-Go` 避开直连 `errno=9019` / `31326` 验证拦截）：
 
 ```powershell
 .\deadseed-rescue-go.exe rescue `
-  --cookie-file baidu_cookie.txt `
   --mode=seed `
-  --manifest candidates.json `
+  --skip-precreate `
+  --cookie-file baidu_cookie.txt `
+  --manifest download_manifest.json `
   --data-root D:\BTData `
+  --save-dir /deadseed_rescue `
   --torrent-dir C:\qBittorrent\BT_backup `
+  --stage-dir D:\BTData\.baidu_stage `
+  --backup-dir D:\BTData\.baidu_backups `
+  --pcsgo-bin D:\tools\BaiduPCS-Go.exe `
   --replace --recheck `
   --qb-url http://127.0.0.1:8080 `
-  --state state/rescue_seed.jsonl
+  --state state/baidu_rescue.jsonl `
+  --max-consec-errors 10
 ```
+
+> 若想把「秒传 + 下载校验做种」合在一步完成，去掉 `--skip-precreate` 即可；`--manifest` 同时支持 `{"candidates": [...]}` 和直接 JSON 数组 `[...]` 两种格式。
+
+**安全与校验机制：**
+- **三重流式校验**（恒定低内存，大文件不爆内存）：精确文件大小 → 整文件 MD5 对齐 `content_md5` → **仅校验完全落在该文件内部的分片 SHA1**（自动避开多文件种子跨界分片误判）。
+- **备份与原子替换**：开启 `--backup-dir` 后，覆盖前会先把旧残片备份至 `<backup-dir>/<BTIH前16位>/<文件路径>`，校验通过再原子替换；失败会自动清理暂存文件。
+- **按种子实时重校验 & 熔断**：每切换一个种子自动通知 qBittorrent `recheck`；连续错误达到 `--max-consec-errors`（默认 `10`，设 `0` 关闭）时自动写入 `CIRCUIT_BREAK` 并安全退出。
 
 常用可选参数：
 - `--data-root`：本地残片根目录（当与 qBittorrent 记录路径不同时填写）
-- `--save-dir`：保存到百度网盘的目录，默认 `/deadseed_rescue`
-- `--download-dir`：不覆盖原文件时，把下载文件保存到该目录
-- `--torrent-dir`：存放 `<BTIH>.torrent` 的目录，用于逐片 SHA1 校验；**默认只有全片校验通过才覆盖原文件**
-- `--pcsgo-bin`：可选填入 `BaiduPCS-Go` 路径，大文件下载更稳定
-- `--replace`：校验通过后替换原残片文件
-- `--recheck`：替换后自动通知 qBittorrent 重新校验做种
-- `--delay`：每次请求间隔，默认 `400ms`
+- `--save-dir`：百度网盘目录，默认 `/deadseed_rescue`
+- `--download-dir`：不覆盖原文件时（不加 `--replace`），把下载文件保存到该目录
+- `--torrent-dir`：存放 `<BTIH>.torrent` 的目录，用于内部片 SHA1 校验
+- `--stage-dir`：独立下载暂存目录
+- `--backup-dir`：覆盖前备份旧残片的目录
+- `--pcsgo-bin`：`BaiduPCS-Go` 可执行文件路径（每次下载自动使用独立临时 `--saveto` 目录，无需修改全局 `savedir`）
+- `--skip-precreate`：跳过秒传，直接从 `<save-dir>/<md5>` 下载已有命中文件（需配合 `--pcsgo-bin`）
+- `--replace`：校验通过后替换原残片文件（默认拒绝未校验覆盖）
+- `--recheck`：每完成一个种子自动通知 qBittorrent 重新校验做种
+- `--max-consec-errors`：连续错误熔断阈值，默认 `10`
+- `--delay`：秒传请求间隔，默认 `400ms`（全量扫描推荐 `800ms`）
 
 ### 独立校验种子完整性
 
@@ -209,7 +246,7 @@
 
 ## 8. 网页操作界面
 
-不想记命令时，可以启动网页控制台，然后用浏览器打开 `http://127.0.0.1:18920`：
+不想记命令时，直接启动网页控制台并打开 `http://127.0.0.1:18920`：
 
 ```powershell
 .\deadseed-rescue-go.exe ui `
@@ -218,16 +255,31 @@
   --data-root D:\BTData `
   --save-dir /deadseed_rescue `
   --state state/probe.jsonl `
+  --seed-manifest download_manifest.json `
+  --seed-state state/baidu_rescue.jsonl `
+  --seed-log-file logs/baidu_rescue_full.log `
+  --torrent-dir C:\qBittorrent\BT_backup `
+  --backup-dir D:\BTData\.baidu_backups `
+  --stage-dir D:\BTData\.baidu_stage `
+  --pcsgo-bin D:\tools\BaiduPCS-Go.exe `
   --delay 800ms
 ```
 
-需要从局域网访问时，加上 `--addr 0.0.0.0:18920`。
+需要从局域网访问时加上 `--addr 0.0.0.0:18920`（注意非回环访问会自动禁用远程浏览器弹窗）。
 
-网页端支持：
-- **秒传命中控制台**：启动 / 断点续传 / 停止任务（可调 `limit`、`delay` 与网盘保存目录），实时查看进度条、HIT/MISS/ERROR/SKIP、命中率、入盘容量、涉及种子数、速度与 ETA、错误汇总、记录筛选搜索与运行日志尾，并自动接管已在运行的任务。
-- **百度账号与空间状态**：顶部显示当前账号及剩余/总容量。
+网页端包含 5 个标签页：
+- **设置向导（新手首次打开自动进入）**：5 步引导完成配置——
+  1. **登录百度网盘**：本机一键弹出独立 Edge/Chrome 窗口自动抓 Cookie（或展开手动粘贴兜底）
+  2. **准备死种清单**：测试连接并后台扫描 qBittorrent，或直接指定已有 `.json` 清单
+  3. **目录与参数确认**：对比网盘剩余空间、抽检 10 个本地残片是否存在、选择间隔预设并支持一键试跑 20 个
+  4. **选择使用模式**：直达全量秒传、生成分享链接或一键注册 `101.saveanna.ru` 密钥
+  5. **完成总览**：汇总检查项并一键启动全量秒传（非敏感参数自动保存在 `state/webui_config.json`）
+- **秒传命中（闪传获取）**：启动 / 断点续传 / 停止全量秒传任务，实时查看进度条、HIT/MISS/ERROR/SKIP、命中率、入盘容量、涉及种子数、速度与 ETA、错误汇总、记录筛选搜索与日志尾，并自动接管已在运行的任务。
+- **下载校验做种**：启停下载救援任务（支持勾选跳过秒传、备份原子替换、按种子 `recheck`、设置熔断阈值），实时展示已救活进度、下载速率、内部片 SHA1 校验结果、熔断状态与下载日志尾。
 - **生成分享链接**：从 `state/probe.jsonl` 命中记录导出 `.deadseed.json` 清单或生成百度分享链接，并可一键填入 `101.saveanna.ru` 提交框。
 - **101.saveanna.ru 联动**：注册获取站点密钥、查询已通过的百度网盘链接、提交新的分享链接。
+
+> **NAS / 多千种 qBittorrent 提示**：若 qBittorrent 挂载数千个死种出现内存占满或 `8080` 卡死无响应，建议关闭「队列忽略慢速种子」（`IgnoreSlowTorrentsForQueueing=false`），并适度收敛并发（例如 `MaxActiveDownloads=20`、`MaxActiveUploads=60`、`MaxActiveTorrents=120`、`MaxConnections=800`、`MaxConnectionsPerTorrent=30`）。
 
 ---
 
@@ -237,6 +289,8 @@
 | :--- | :--- | :--- |
 | `-6` / `112` | 登录已过期 | 重新从浏览器获取 `BDUSS` 和 `STOKEN` 更新 `baidu_cookie.txt` |
 | `31326` / `31119` | 下载被限流或触发防盗链 | 降低操作频率，或加上 `--pcsgo-bin` 使用 `BaiduPCS-Go` 下载 |
+| `9019`（`need verify`） | 百度直连 `filemetas` 下载接口触发验证拦截 | 加上 `--pcsgo-bin` 改用 `BaiduPCS-Go` 下载（可搭配 `--skip-precreate`） |
+| `CIRCUIT_BREAK` | 连续失败达到 `--max-consec-errors` 触发熔断 | 检查 Cookie、`BaiduPCS-Go` 登录状态或网络，修复后重跑原命令自动续传 |
 | `31066` | 网盘中找不到该文件 | 确认秒传是否真的命中（`return_type=2`） |
 | `115` | 该文件被限制分享 | 跳过该文件，继续处理其他文件 |
 | `110` | 达到当天分享数量上限 | 停止分享，24 小时后再试 |

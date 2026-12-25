@@ -2,7 +2,9 @@ package torrent
 
 import (
 	"bytes"
+	"crypto/md5"
 	"crypto/sha1"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -170,5 +172,55 @@ func TestThreeFileSinglePieceSpan(t *testing.T) {
 	}
 	if _, err := InspectOwnedSpans(meta, meta.Files[1], p1, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVerifyFileInsideMultiFileBoundary(t *testing.T) {
+	// 3 files with piece length 10:
+	// f0: 6 bytes [0..6)   -> touches piece 0 (boundary)
+	// f1: 20 bytes [6..26) -> touches pieces 0 (boundary), 1 (INSIDE [10..20)), 2 (boundary)
+	// f2: 4 bytes [26..30) -> touches piece 2 (boundary)
+	f0 := []byte("012345")
+	f1 := []byte("ABCDEFGHIJKLMNOPQRST")
+	f2 := []byte("wxyz")
+	full := append(append(append([]byte{}, f0...), f1...), f2...)
+	var pieces []byte
+	for i := 0; i < len(full); i += 10 {
+		s := sha1.Sum(full[i : i+10])
+		pieces = append(pieces, s[:]...)
+	}
+	mk := func(b []byte, name string) map[string]any {
+		return map[string]any{"length": int64(len(b)), "path": []any{[]byte("sub"), []byte(name)}}
+	}
+	info := map[string]any{
+		"name": "bundle", "piece length": int64(10), "pieces": pieces,
+		"files": []any{mk(f0, "f0"), mk(f1, "f1"), mk(f2, "f2")},
+	}
+	raw, _ := Bencode(map[string]any{"info": info})
+	meta, err := ParseTorrentBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// FindFile handles both stripped and prefixed paths.
+	if meta.FindFile("sub/f1") == nil || meta.FindFile("bundle/sub/f1") == nil {
+		t.Fatal("FindFile prefix handling failed")
+	}
+	dir := t.TempDir()
+	p1 := filepath.Join(dir, "f1")
+	_ = os.WriteFile(p1, f1, 0o644)
+	sum := md5.Sum(f1)
+	f1MD5 := hex.EncodeToString(sum[:])
+
+	vr, err := VerifyFileInside(meta, meta.Files[1], p1, f1MD5)
+	if err != nil || !vr.OK || vr.InsideOk != 1 || vr.InsideTotal != 1 {
+		t.Fatalf("expected OK 1/1 for middle file, got %+v err=%v", vr, err)
+	}
+	// Corrupt an edge byte outside the interior piece -> MD5 must still catch it!
+	bad := append([]byte{}, f1...)
+	bad[0] ^= 0xff
+	_ = os.WriteFile(p1, bad, 0o644)
+	vr2, err := VerifyFileInside(meta, meta.Files[1], p1, f1MD5)
+	if err != nil || vr2.OK || vr2.MD5OK {
+		t.Fatalf("expected MD5 failure on boundary byte flip, got %+v err=%v", vr2, err)
 	}
 }

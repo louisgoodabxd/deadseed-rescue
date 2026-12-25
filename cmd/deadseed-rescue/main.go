@@ -96,6 +96,8 @@ type rescueRecord struct {
 	RemotePath     string `json:"remote_path,omitempty"`
 	FsID           int64  `json:"fs_id,omitempty"`
 	VerifiedPieces string `json:"verified_pieces,omitempty"`
+	MD5OK          bool   `json:"md5_ok,omitempty"`
+	Backup         string `json:"backup,omitempty"`
 	Message        string `json:"message,omitempty"`
 	Timestamp      int64  `json:"timestamp"`
 }
@@ -279,7 +281,11 @@ func cmdRescue(cmdName string, args []string) error {
 	saveDir := fs.String("save-dir", saveanna.DefaultPanDir, "Baidu cloud folder")
 	downloadDir := fs.String("download-dir", "", "Output download directory (mode=seed)")
 	torrentDir := fs.String("torrent-dir", "", "Directory with <hash>.torrent for SHA1 verification")
-	pcsgoBin := fs.String("pcsgo-bin", "", "Optional BaiduPCS-Go path")
+	pcsgoBin := fs.String("pcsgo-bin", "", "Optional BaiduPCS-Go path (recommended when dlink returns 9019/31326)")
+	skipPrecreate := fs.Bool("skip-precreate", false, "mode=seed: skip precreate and download directly from <save-dir>/<md5>")
+	stageDir := fs.String("stage-dir", "", "mode=seed: isolated staging directory for downloaded files before verify+replace")
+	backupDir := fs.String("backup-dir", "", "mode=seed: back up existing partial file to <backup-dir>/<hash16>/<file> before --replace")
+	maxConsecErr := fs.Int("max-consec-errors", 10, "mode=seed: circuit-breaker abort after N consecutive errors (0=disable)")
 	replaceBack := fs.Bool("replace", false, "Replace original partial file after SHA1 check")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow --replace without full SHA1 verification (unsafe)")
 	recheck := fs.Bool("recheck", false, "Trigger qBittorrent recheck after replace")
@@ -299,28 +305,67 @@ func cmdRescue(cmdName string, args []string) error {
 	if *manifest == "" {
 		return fmt.Errorf("--manifest is required")
 	}
-	client, err := makeBaidu(*cookieFile)
-	if err != nil {
-		return err
+	isProbe := cmdName == "probe"
+	runMode := strings.ToLower(strings.TrimSpace(*mode))
+	if runMode != "seed" && runMode != "share" {
+		return fmt.Errorf("--mode must be 'seed' or 'share'")
 	}
-	uk, err := client.GetUK()
-	if err != nil {
-		return err
+	if *skipPrecreate && (isProbe || runMode != "seed") {
+		return fmt.Errorf("--skip-precreate is only valid with rescue --mode=seed")
+	}
+	if *skipPrecreate && *pcsgoBin == "" {
+		return fmt.Errorf("--skip-precreate requires --pcsgo-bin (since no fs_id is fetched from precreate)")
+	}
+	var client *baidu.Client
+	var uk int64
+	if !*skipPrecreate {
+		var cerr error
+		client, cerr = makeBaidu(*cookieFile)
+		if cerr != nil {
+			return cerr
+		}
+		uk, cerr = client.GetUK()
+		if cerr != nil {
+			return cerr
+		}
+	} else {
+		client = baidu.New("", "")
 	}
 	cands, err := scanner.LoadManifest(*manifest)
 	if err != nil {
 		return err
 	}
 	done := loadDoneKeys(*statePath)
-	isProbe := cmdName == "probe"
-	runMode := strings.ToLower(strings.TrimSpace(*mode))
-	if runMode != "seed" && runMode != "share" {
-		return fmt.Errorf("--mode must be 'seed' or 'share'")
-	}
 
 	counts := map[string]int{"HIT": 0, "MISS": 0, "RESCUED": 0, "SKIP": 0, "ERROR": 0, "RESUMED": 0}
 	var savedEntries []share.DistributionEntry
 	var recheckSet = map[string]bool{}
+	var qbClient *qbittorrent.Client
+	qbLoggedIn := false
+	flushRecheck := func(hash string) {
+		if !*recheck || hash == "" || !recheckSet[hash] {
+			return
+		}
+		if qbClient == nil {
+			qbClient = qbittorrent.New(*qbURL, *qbUser, *qbPass)
+		}
+		if !qbLoggedIn {
+			if err := qbClient.Login(); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN qb login: %v\n", err)
+				return
+			}
+			qbLoggedIn = true
+		}
+		if err := qbClient.Recheck(hash); err != nil {
+			fmt.Fprintf(os.Stderr, "WARN qb recheck %s: %v\n", hash, err)
+		} else {
+			fmt.Printf("RECHECK %s ok\n", hash)
+		}
+		delete(recheckSet, hash)
+	}
+	curHash := ""
+	consecErr := 0
+	var circuitBreakErr error
 	processed := 0
 
 	for _, c := range cands {
@@ -332,6 +377,10 @@ func cmdRescue(cmdName string, args []string) error {
 			counts["RESUMED"]++
 			continue
 		}
+		if !isProbe && runMode == "seed" && curHash != "" && c.InfoHash != curHash {
+			flushRecheck(curHash)
+		}
+		curHash = c.InfoHash
 		root := c.SavePath
 		if *dataRoot != "" {
 			root = *dataRoot
@@ -343,59 +392,76 @@ func cmdRescue(cmdName string, args []string) error {
 			processed++
 			continue
 		}
-		if _, err := os.Stat(localPath); err != nil {
-			counts["SKIP"]++
-			appendRecord(*statePath, rescueRecord{InfoHash: c.InfoHash, File: c.File, ContentMD5: c.ContentMD5, Size: c.Size, Status: "SKIP", Message: "file missing", Timestamp: time.Now().Unix()})
-			processed++
-			continue
-		}
-		headLen := c.Size
-		if headLen > torrent.SliceBytes {
-			headLen = torrent.SliceBytes
-		}
-		f, err := os.Open(localPath)
-		if err != nil {
-			counts["ERROR"]++
-			processed++
-			continue
-		}
-		head := make([]byte, headLen)
-		n, rerr := io.ReadFull(f, head)
-		f.Close()
-		if rerr != nil || int64(n) < headLen {
-			counts["SKIP"]++
-			processed++
-			continue
-		}
-		sum := md5.Sum(head)
-		sliceMD5 := hex.EncodeToString(sum[:])
-		ts, off, _, ok := baidu.FindProofTimestamp(uk, c.ContentMD5, c.Size, []baidu.Span{{Start: 0, End: headLen}}, 20000, 3500, 0)
-		if !ok {
-			counts["SKIP"]++
-			processed++
-			continue
-		}
-		pLen := c.Size
-		if pLen > baidu.ProofBytes {
-			pLen = baidu.ProofBytes
-		}
-		if off < 0 || pLen < 0 || off+pLen > int64(len(head)) {
-			counts["SKIP"]++
-			processed++
-			continue
-		}
-		proof := head[off : off+pLen]
+
 		remotePath := baidu.NormalizeRemotePath(strings.TrimRight(*saveDir, "/") + "/" + c.ContentMD5)
-		res, err := client.Precreate(remotePath, c.Size, c.ContentMD5, sliceMD5, proof, ts, nil, 3)
-		if err != nil {
-			counts["ERROR"]++
-			appendRecord(*statePath, rescueRecord{InfoHash: c.InfoHash, File: c.File, ContentMD5: c.ContentMD5, Size: c.Size, Status: "ERROR", Message: err.Error(), Timestamp: time.Now().Unix()})
-			processed++
-			continue
+		var res baidu.PrecreateResult
+		if *skipPrecreate {
+			res = baidu.PrecreateResult{Status: "HIT", ReturnType: 2, RemotePath: remotePath}
+		} else {
+			if _, err := os.Stat(localPath); err != nil {
+				counts["SKIP"]++
+				appendRecord(*statePath, rescueRecord{InfoHash: c.InfoHash, File: c.File, ContentMD5: c.ContentMD5, Size: c.Size, Status: "SKIP", Message: "file missing", Timestamp: time.Now().Unix()})
+				processed++
+				continue
+			}
+			headLen := c.Size
+			if headLen > torrent.SliceBytes {
+				headLen = torrent.SliceBytes
+			}
+			f, err := os.Open(localPath)
+			if err != nil {
+				counts["ERROR"]++
+				processed++
+				continue
+			}
+			head := make([]byte, headLen)
+			n, rerr := io.ReadFull(f, head)
+			f.Close()
+			if rerr != nil || int64(n) < headLen {
+				counts["SKIP"]++
+				processed++
+				continue
+			}
+			sum := md5.Sum(head)
+			sliceMD5 := hex.EncodeToString(sum[:])
+			ts, off, _, ok := baidu.FindProofTimestamp(uk, c.ContentMD5, c.Size, []baidu.Span{{Start: 0, End: headLen}}, 20000, 3500, 0)
+			if !ok {
+				counts["SKIP"]++
+				processed++
+				continue
+			}
+			pLen := c.Size
+			if pLen > baidu.ProofBytes {
+				pLen = baidu.ProofBytes
+			}
+			if off < 0 || pLen < 0 || off+pLen > int64(len(head)) {
+				counts["SKIP"]++
+				processed++
+				continue
+			}
+			proof := head[off : off+pLen]
+			var perr error
+			res, perr = client.Precreate(remotePath, c.Size, c.ContentMD5, sliceMD5, proof, ts, nil, 3)
+			if perr != nil {
+				counts["ERROR"]++
+				appendRecord(*statePath, rescueRecord{InfoHash: c.InfoHash, File: c.File, ContentMD5: c.ContentMD5, Size: c.Size, Status: "ERROR", Message: perr.Error(), Timestamp: time.Now().Unix()})
+				processed++
+				if !isProbe && runMode == "seed" && *maxConsecErr > 0 {
+					consecErr++
+					if consecErr >= *maxConsecErr {
+						appendRecord(*statePath, rescueRecord{Status: "CIRCUIT_BREAK", Message: fmt.Sprintf("%d consecutive errors", consecErr), Timestamp: time.Now().Unix()})
+						circuitBreakErr = fmt.Errorf("circuit breaker triggered after %d consecutive errors", consecErr)
+						break
+					}
+				}
+				continue
+			}
 		}
 		status := res.Status
 		msg := res.ErrMsg
 		verified := ""
+		md5OK := false
+		backupPath := ""
 		if res.Status == "HIT" {
 			fsID := res.FsID
 			savedEntries = append(savedEntries, share.DistributionEntry{
@@ -403,60 +469,109 @@ func cmdRescue(cmdName string, args []string) error {
 				ContentMD5: c.ContentMD5, RemotePath: res.RemotePath, FsID: &fsID,
 			})
 			if !isProbe && runMode == "seed" {
-				dest := localPath + ".rescue_tmp"
-				if !*replaceBack && *downloadDir != "" {
-					if !isHexLen(c.ContentMD5, 32) {
-						status = "ERROR"
-						msg = "invalid content MD5"
-						counts[status]++
-						processed++
-						continue
-					}
-					dest = filepath.Join(*downloadDir, c.ContentMD5)
-				}
-				dlPath, dlErr := client.DownloadToFile(res.RemotePath, dest, res.FsID, *pcsgoBin, c.Size)
-				if dlErr != nil || dlPath == "" {
+				if !isHexLen(c.ContentMD5, 32) {
 					status = "ERROR"
-					msg = fmt.Sprintf("download failed: %v", dlErr)
+					msg = "invalid content MD5"
 				} else {
-					okReplace := *allowUnverified
-					if *torrentDir != "" && isHexLen(c.InfoHash, 40) {
-						tp := filepath.Join(*torrentDir, c.InfoHash+".torrent")
-						if meta, merr := torrent.ParseTorrent(tp); merr == nil {
-							entry := meta.FindFile(c.File)
-							if entry == nil && len(meta.Files) == 1 {
-								entry = &meta.Files[0]
-							}
-							if entry != nil {
-								if after, aerr := torrent.InspectOwnedSpans(meta, *entry, dest, true); aerr == nil {
-									verified = fmt.Sprintf("%d/%d", after.OkPieces, after.TotalPieces)
-									okReplace = (after.OkPieces == after.TotalPieces) || *allowUnverified
+					dest := localPath + ".rescue_tmp"
+					cleanupDest := true
+					if !*replaceBack && *downloadDir != "" {
+						dest = filepath.Join(*downloadDir, c.ContentMD5)
+						cleanupDest = false
+					} else if *stageDir != "" {
+						_ = os.MkdirAll(*stageDir, 0o755)
+						dest = filepath.Join(*stageDir, c.ContentMD5+".rescue_tmp")
+					}
+					dlPath, dlErr := client.DownloadToFile(res.RemotePath, dest, res.FsID, *pcsgoBin, c.Size)
+					if dlErr != nil || dlPath == "" {
+						status = "ERROR"
+						msg = fmt.Sprintf("download failed: %v", dlErr)
+					} else {
+						okReplace := *allowUnverified
+						verifyReason := ""
+						if *torrentDir != "" && isHexLen(c.InfoHash, 40) {
+							tp := filepath.Join(*torrentDir, c.InfoHash+".torrent")
+							meta, merr := torrent.ParseTorrent(tp)
+							if merr != nil {
+								verifyReason = "torrent parse failed: " + merr.Error()
+							} else {
+								entry := meta.FindFile(c.File)
+								if entry == nil && len(meta.Files) == 1 {
+									entry = &meta.Files[0]
+								}
+								if entry == nil {
+									verifyReason = "file entry not found in torrent: " + c.File
+								} else {
+									vr, verr := torrent.VerifyFileInside(meta, *entry, dest, c.ContentMD5)
+									if verr != nil {
+										verifyReason = verr.Error()
+									} else {
+										verified = fmt.Sprintf("%d/%d", vr.InsideOk, vr.InsideTotal)
+										md5OK = vr.MD5OK
+										okReplace = vr.OK || *allowUnverified
+										if !vr.OK {
+											verifyReason = vr.Reason
+										}
+									}
 								}
 							}
-						}
-					}
-					if *replaceBack {
-						if okReplace {
-							if err := os.Rename(dest, localPath); err == nil {
-								status = "RESCUED"
-								recheckSet[c.InfoHash] = true
-							} else if cerr := copyFile(dest, localPath); cerr != nil {
-								status = "ERROR"
-								msg = cerr.Error()
-							} else if rerr := os.Remove(dest); rerr != nil {
-								status = "ERROR"
-								msg = rerr.Error()
+						} else if *replaceBack && !*allowUnverified {
+							// Even without --torrent-dir, still require streaming full-file MD5 match.
+							if actual, merr := torrent.ComputeFileMD5(dest); merr == nil {
+								md5OK = strings.EqualFold(actual, c.ContentMD5)
+								okReplace = md5OK
+								if !md5OK {
+									verifyReason = fmt.Sprintf("md5 mismatch: got %s want %s", actual, c.ContentMD5)
+								}
 							} else {
-								status = "RESCUED"
-								recheckSet[c.InfoHash] = true
+								verifyReason = merr.Error()
+							}
+						}
+						if *replaceBack {
+							if okReplace {
+								if *backupDir != "" {
+									if _, serr := os.Stat(localPath); serr == nil {
+										hPrefix := c.InfoHash
+										if len(hPrefix) > 16 {
+											hPrefix = hPrefix[:16]
+										}
+										if bp, berr := safeJoin(*backupDir, filepath.Join(hPrefix, c.File)); berr == nil {
+											if cerr := copyFile(localPath, bp); cerr != nil {
+												fmt.Fprintf(os.Stderr, "WARN backup %s: %v\n", bp, cerr)
+											} else {
+												backupPath = bp
+											}
+										}
+									}
+								}
+								_ = os.MkdirAll(filepath.Dir(localPath), 0o755)
+								if err := os.Rename(dest, localPath); err == nil {
+									status = "RESCUED"
+									recheckSet[c.InfoHash] = true
+								} else if cerr := copyFile(dest, localPath); cerr != nil {
+									status = "ERROR"
+									msg = cerr.Error()
+								} else if rerr := os.Remove(dest); rerr != nil {
+									status = "ERROR"
+									msg = rerr.Error()
+								} else {
+									status = "RESCUED"
+									recheckSet[c.InfoHash] = true
+								}
+							} else {
+								if cleanupDest {
+									_ = os.Remove(dest)
+								}
+								status = "ERROR"
+								if verifyReason != "" {
+									msg = "verify failed: " + verifyReason
+								} else {
+									msg = "SHA1 verify failed (" + verified + ")"
+								}
 							}
 						} else {
-							_ = os.Remove(dest)
-							status = "ERROR"
-							msg = "SHA1 verify failed (" + verified + ")"
+							status = "RESCUED"
 						}
-					} else {
-						status = "RESCUED"
 					}
 				}
 			}
@@ -466,23 +581,32 @@ func cmdRescue(cmdName string, args []string) error {
 			InfoHash: c.InfoHash, File: c.File, ContentMD5: c.ContentMD5, Size: c.Size,
 			Status: status, Errno: res.Errno, ReturnType: res.ReturnType,
 			RemotePath: res.RemotePath, FsID: res.FsID, VerifiedPieces: verified,
-			Message: msg, Timestamp: time.Now().Unix(),
+			MD5OK: md5OK, Backup: backupPath, Message: msg, Timestamp: time.Now().Unix(),
 		})
 		processed++
-		if *delay > 0 {
+		if !isProbe && runMode == "seed" {
+			if status == "ERROR" {
+				consecErr++
+				if *maxConsecErr > 0 && consecErr >= *maxConsecErr {
+					appendRecord(*statePath, rescueRecord{Status: "CIRCUIT_BREAK", Message: fmt.Sprintf("%d consecutive errors", consecErr), Timestamp: time.Now().Unix()})
+					circuitBreakErr = fmt.Errorf("circuit breaker triggered after %d consecutive errors", consecErr)
+					break
+				}
+			} else if status == "RESCUED" {
+				consecErr = 0
+			}
+		}
+		if *delay > 0 && !*skipPrecreate {
 			time.Sleep(*delay)
 		}
 	}
 
+	if !isProbe && runMode == "seed" && curHash != "" {
+		flushRecheck(curHash)
+	}
 	if *recheck && len(recheckSet) > 0 {
-		qb := qbittorrent.New(*qbURL, *qbUser, *qbPass)
-		if err := qb.Login(); err != nil {
-			fmt.Fprintf(os.Stderr, "WARN qb login: %v\n", err)
-		}
 		for h := range recheckSet {
-			if err := qb.Recheck(h); err != nil {
-				fmt.Fprintf(os.Stderr, "WARN qb recheck %s: %v\n", h, err)
-			}
+			flushRecheck(h)
 		}
 	}
 
@@ -547,6 +671,9 @@ func cmdRescue(cmdName string, args []string) error {
 	}
 
 	printJSON(counts)
+	if circuitBreakErr != nil {
+		return circuitBreakErr
+	}
 	if shareFatal != nil {
 		return fmt.Errorf("share link creation failed: %w", shareFatal)
 	}

@@ -511,6 +511,14 @@ func IsDownloadRiskError(err error) bool {
 	return strings.Contains(s, "31326") || strings.Contains(s, "31119") || strings.Contains(s, "anti hotlinking")
 }
 
+func IsDownloadVerifyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "9019") || strings.Contains(s, "need verify")
+}
+
 func (c *Client) GetDlink(fsID int64) (string, error) {
 	fsids, _ := json.Marshal([]int64{fsID})
 	u := "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=" + url.QueryEscape(string(fsids)) + "&dlink=1"
@@ -541,10 +549,27 @@ func (c *Client) DownloadToFile(remotePath, destPath string, fsID int64, pcsgoBi
 	}
 	absDest, _ := filepath.Abs(destPath)
 	if pcsgoBin != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3600*time.Second)
+		timeout := 300 * time.Second
+		if expectedSize > 0 {
+			if est := time.Duration(expectedSize/400_000) * time.Second; est > timeout {
+				timeout = est
+			}
+		}
+		if timeout > 3600*time.Second {
+			timeout = 3600 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		saveDir := filepath.Dir(absDest)
-		cmd := exec.CommandContext(ctx, pcsgoBin, "d", NormalizeRemotePath(remotePath), "--saveto", saveDir)
+		saveParent := filepath.Dir(absDest)
+		stageDir, err := os.MkdirTemp(saveParent, ".pcsgo_*")
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(stageDir)
+
+		normRemote := NormalizeRemotePath(remotePath)
+		targetName := filepath.Base(normRemote)
+		cmd := exec.CommandContext(ctx, pcsgoBin, "download", "--saveto", stageDir, "--ow", normRemote)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			s := string(out)
@@ -553,13 +578,46 @@ func (c *Client) DownloadToFile(remotePath, destPath string, fsID int64, pcsgoBi
 			}
 			return "", newErr("BaiduPCS-Go download failed: %v: %s", err, s)
 		}
-		downloaded := filepath.Join(saveDir, filepath.Base(remotePath))
-		if _, err := os.Stat(downloaded); err != nil {
-			return "", newErr("BaiduPCS-Go exited 0 but file missing: %s", downloaded)
+		// Walk stageDir recursively because BaiduPCS-Go may preserve subdirs.
+		downloaded := ""
+		_ = filepath.WalkDir(stageDir, func(path string, d os.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return nil
+			}
+			if d.Name() == targetName {
+				downloaded = path
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		if downloaded == "" {
+			s := string(out)
+			if len(s) > 300 {
+				s = s[len(s)-300:]
+			}
+			return "", newErr("BaiduPCS-Go exited 0 but file missing under %s: %s", stageDir, s)
 		}
-		if downloaded != absDest {
-			if err := os.Rename(downloaded, absDest); err != nil {
-				return "", err
+		if expectedSize > 0 {
+			if fi, serr := os.Stat(downloaded); serr == nil && fi.Size() != expectedSize {
+				return "", newErr("Downloaded size mismatch: got %d, expected %d", fi.Size(), expectedSize)
+			}
+		}
+		if err := os.Rename(downloaded, absDest); err != nil {
+			in, oerr := os.Open(downloaded)
+			if oerr != nil {
+				return "", oerr
+			}
+			outF, cerr := os.Create(absDest)
+			if cerr != nil {
+				in.Close()
+				return "", cerr
+			}
+			_, cpErr := io.Copy(outF, in)
+			in.Close()
+			outF.Close()
+			if cpErr != nil {
+				_ = os.Remove(absDest)
+				return "", cpErr
 			}
 		}
 		return destPath, nil
@@ -569,6 +627,9 @@ func (c *Client) DownloadToFile(remotePath, destPath string, fsID int64, pcsgoBi
 	}
 	dlink, err := c.GetDlink(fsID)
 	if err != nil {
+		if IsDownloadVerifyError(err) || IsDownloadRiskError(err) {
+			return "", newErr("%v (hint: pass --pcsgo-bin to fall back to BaiduPCS-Go)", err)
+		}
 		return "", err
 	}
 	req, err := http.NewRequest("GET", c.resolveURL(dlink), nil)

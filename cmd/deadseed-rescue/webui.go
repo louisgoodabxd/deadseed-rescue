@@ -28,19 +28,31 @@ import (
 )
 
 type webUIConfig struct {
-	Addr         string
-	AllowedSites []string
-	CookieFile   string
-	ManifestPath string
-	DataRoot     string
-	SaveDir      string
-	StatePath    string
-	PIDFile      string
-	LogFile      string
-	ShareDir     string
-	DefaultDelay string
-	DefaultLimit int
-	ExePath      string
+	Addr                string
+	AllowedSites        []string
+	CookieFile          string
+	ManifestPath        string
+	DataRoot            string
+	SaveDir             string
+	StatePath           string
+	PIDFile             string
+	LogFile             string
+	ShareDir            string
+	ConfigFile          string
+	QBURL               string
+	SiteURL             string
+	DefaultDelay        string
+	DefaultLimit        int
+	SeedManifestPath    string
+	SeedStatePath       string
+	SeedPIDFile         string
+	SeedLogFile         string
+	TorrentDir          string
+	BackupDir           string
+	StageDir            string
+	PCSGoBin            string
+	ExePath             string
+	baiduBaseURLForTest string
 }
 
 type manifestCache struct {
@@ -110,6 +122,14 @@ func (mc *manifestCache) get(path string) (manifestSummary, error) {
 	mc.totalHashes = s.TotalHashes
 	mc.mu.Unlock()
 	return s, nil
+}
+
+func (mc *manifestCache) invalidate() {
+	mc.mu.Lock()
+	mc.path = ""
+	mc.size = 0
+	mc.modTime = time.Time{}
+	mc.mu.Unlock()
 }
 
 type probeProcessInfo struct {
@@ -209,6 +229,12 @@ func (pm *probeManager) status() probeProcessInfo {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	return pm.infoLocked()
+}
+
+func (pm *probeManager) setConfig(cfg webUIConfig) {
+	pm.mu.Lock()
+	pm.cfg = cfg
+	pm.mu.Unlock()
 }
 
 func validateSaveDir(raw string) (string, error) {
@@ -642,6 +668,13 @@ type baiduStatusCache struct {
 	expires time.Time
 }
 
+func (bc *baiduStatusCache) set(snap baiduStatusSnapshot) {
+	bc.mu.Lock()
+	bc.snap = snap
+	bc.expires = time.Now().Add(30 * time.Second)
+	bc.mu.Unlock()
+}
+
 func (bc *baiduStatusCache) get(cookieFile string, force bool) baiduStatusSnapshot {
 	bc.mu.Lock()
 	if !force && time.Now().Before(bc.expires) && bc.snap.CheckedAt > 0 {
@@ -726,10 +759,28 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 	if cfg.ShareDir == "" {
 		cfg.ShareDir = "shares"
 	}
+	if cfg.QBURL == "" {
+		cfg.QBURL = "http://127.0.0.1:8080"
+	}
+	if cfg.SiteURL == "" && len(cfg.AllowedSites) > 0 {
+		cfg.SiteURL = strings.TrimSpace(cfg.AllowedSites[0])
+	}
 	allowed := cfg.AllowedSites
+	if cfg.SeedStatePath == "" {
+		cfg.SeedStatePath = "state/baidu_rescue.jsonl"
+	}
+	if cfg.SeedPIDFile == "" {
+		cfg.SeedPIDFile = "state/seed.pid"
+	}
+	if cfg.SeedLogFile == "" {
+		cfg.SeedLogFile = "logs/baidu_rescue_full.log"
+	}
 	mc := &manifestCache{}
+	seedMC := &manifestCache{}
 	pm := &probeManager{cfg: cfg}
+	sm := &seedManager{cfg: cfg}
 	bc := &baiduStatusCache{}
+	rt := &webUIRuntime{cfg: cfg, mc: mc, pm: pm, seed: sm, bc: bc, scan: &qbScanJob{}, browser: newBrowserLoginManager()}
 
 	checkPost := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method != http.MethodPost {
@@ -754,6 +805,8 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	registerSetupRoutes(mux, rt, checkPost)
+	registerSeedRoutes(mux, rt, seedMC, checkPost)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		html := strings.ReplaceAll(webUIHTML, "__CSRF_TOKEN__", csrfToken)
@@ -767,7 +820,8 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 			return
 		}
 		force := r.URL.Query().Get("refresh") == "1"
-		writeJSON(w, http.StatusOK, bc.get(cfg.CookieFile, force))
+		cur := rt.getConfig()
+		writeJSON(w, http.StatusOK, bc.get(cur.CookieFile, force))
 	})
 
 	mux.HandleFunc("/api/probe/status", func(w http.ResponseWriter, r *http.Request) {
@@ -775,24 +829,27 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
 			return
 		}
+		cur := rt.getConfig()
 		q := r.URL.Query()
 		tail, _ := strconv.Atoi(q.Get("tail"))
-		ms, merr := mc.get(cfg.ManifestPath)
-		stats := computeProbeStats(cfg.StatePath, ms, tail, q.Get("status"), q.Get("q"), time.Now().Unix())
-		bduss, _ := baidu.LoadCookie(cfg.CookieFile)
+		ms, merr := mc.get(cur.ManifestPath)
+		stats := computeProbeStats(cur.StatePath, ms, tail, q.Get("status"), q.Get("q"), time.Now().Unix())
+		bduss, _ := baidu.LoadCookie(cur.CookieFile)
 		resp := map[string]any{
 			"process":  pm.status(),
 			"stats":    stats,
-			"log_tail": readLogTail(cfg.LogFile, 30),
+			"log_tail": readLogTail(cur.LogFile, 30),
 			"config": map[string]any{
-				"manifest":          cfg.ManifestPath,
-				"data_root":         cfg.DataRoot,
-				"state":             cfg.StatePath,
-				"save_dir":          cfg.SaveDir,
-				"log_file":          cfg.LogFile,
-				"delay":             cfg.DefaultDelay,
-				"limit":             cfg.DefaultLimit,
-				"share_dir":         cfg.ShareDir,
+				"manifest":          cur.ManifestPath,
+				"data_root":         cur.DataRoot,
+				"state":             cur.StatePath,
+				"save_dir":          cur.SaveDir,
+				"log_file":          cur.LogFile,
+				"delay":             cur.DefaultDelay,
+				"limit":             cur.DefaultLimit,
+				"share_dir":         cur.ShareDir,
+				"qb_url":            cur.QBURL,
+				"site_url":          cur.SiteURL,
 				"cookie_configured": bduss != "",
 			},
 			"updated_at": time.Now().Unix(),
@@ -807,6 +864,7 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 		if !checkPost(w, r) {
 			return
 		}
+		cur := rt.getConfig()
 		var req struct {
 			Limit   int    `json:"limit"`
 			Delay   string `json:"delay"`
@@ -817,10 +875,10 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 			return
 		}
 		if req.Delay == "" {
-			req.Delay = cfg.DefaultDelay
+			req.Delay = cur.DefaultDelay
 		}
 		if req.SaveDir == "" {
-			req.SaveDir = cfg.SaveDir
+			req.SaveDir = cur.SaveDir
 		}
 		info, err := pm.start(req.Limit, req.Delay, req.SaveDir)
 		if err != nil {
@@ -873,7 +931,8 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "period must be 0, 1, 7, or 30"})
 			return
 		}
-		entries, err := share.LoadEntriesFromJSONL(cfg.StatePath)
+		cur := rt.getConfig()
+		entries, err := share.LoadEntriesFromJSONL(cur.StatePath)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取状态文件失败: " + err.Error()})
 			return
@@ -900,7 +959,7 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 		}
 		var sl *share.ShareLink
 		if !req.NoShareAPI {
-			c, err := makeBaidu(cfg.CookieFile)
+			c, err := makeBaidu(cur.CookieFile)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
@@ -924,7 +983,7 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 		}
 		m := share.BuildManifest(title, filtered, sl)
 		fname := "pack_" + time.Now().Format("20060102_150405") + ".deadseed.json"
-		outPath, sjErr := safeJoin(cfg.ShareDir, fname)
+		outPath, sjErr := safeJoin(cur.ShareDir, fname)
 		if sjErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": sjErr.Error()})
 			return
@@ -1059,7 +1118,20 @@ func cmdWebUI(args []string) error {
 	shareDir := fs.String("share-dir", "shares", "Directory to save exported .deadseed.json manifests")
 	delay := fs.String("delay", "800ms", "Default delay between precreate calls")
 	limit := fs.Int("limit", 0, "Default limit for probe starts (0=all)")
+	configFile := fs.String("config", "state/webui_config.json", "Persistent non-secret Web UI config file")
+	qbURL := fs.String("qb-url", "http://127.0.0.1:8080", "Default qBittorrent WebUI URL for setup wizard")
+	seedManifest := fs.String("seed-manifest", "", "Optional download manifest JSON for seed rescue tab")
+	seedState := fs.String("seed-state", "state/baidu_rescue.jsonl", "Seed rescue JSONL ledger path")
+	seedPIDFile := fs.String("seed-pid-file", "state/seed.pid", "Seed rescue PID file path")
+	seedLogFile := fs.String("seed-log-file", "logs/baidu_rescue_full.log", "Seed rescue log file path")
+	torrentDir := fs.String("torrent-dir", "", "Directory with <hash>.torrent for seed verification")
+	backupDir := fs.String("backup-dir", "", "Optional backup directory before --replace")
+	stageDir := fs.String("stage-dir", "", "Optional staging directory for seed downloads")
+	pcsgoBin := fs.String("pcsgo-bin", "", "Optional BaiduPCS-Go binary path for seed downloads")
 	_ = fs.Parse(args)
+
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
 	tokBytes := make([]byte, 32)
 	if _, err := rand.Read(tokBytes); err != nil {
@@ -1067,28 +1139,55 @@ func cmdWebUI(args []string) error {
 	}
 	csrfToken := hex.EncodeToString(tokBytes)
 
-	if host, _, err := net.SplitHostPort(*addr); err == nil {
-		isLoop := host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			isLoop = true
-		}
-		if !isLoop {
-			fmt.Fprintf(os.Stderr, "SECURITY WARNING: --addr %s is not loopback; WebUI (with CSRF token) will be network-accessible.\n", *addr)
-		}
+	if !isLoopbackAddr(*addr) {
+		fmt.Fprintf(os.Stderr, "SECURITY WARNING: --addr %s is not loopback; WebUI (with CSRF token) will be network-accessible.\n", *addr)
 	}
 	cfg := webUIConfig{
-		Addr:         *addr,
-		AllowedSites: strings.Split(*allowedSite, ","),
-		CookieFile:   *cookieFile,
-		ManifestPath: *manifest,
-		DataRoot:     *dataRoot,
-		SaveDir:      *saveDir,
-		StatePath:    *statePath,
-		PIDFile:      *pidFile,
-		LogFile:      *logFile,
-		ShareDir:     *shareDir,
-		DefaultDelay: *delay,
-		DefaultLimit: *limit,
+		Addr:             *addr,
+		AllowedSites:     strings.Split(*allowedSite, ","),
+		CookieFile:       *cookieFile,
+		ManifestPath:     *manifest,
+		DataRoot:         *dataRoot,
+		SaveDir:          *saveDir,
+		StatePath:        *statePath,
+		PIDFile:          *pidFile,
+		LogFile:          *logFile,
+		ShareDir:         *shareDir,
+		ConfigFile:       *configFile,
+		QBURL:            *qbURL,
+		DefaultDelay:     *delay,
+		DefaultLimit:     *limit,
+		SeedManifestPath: *seedManifest,
+		SeedStatePath:    *seedState,
+		SeedPIDFile:      *seedPIDFile,
+		SeedLogFile:      *seedLogFile,
+		TorrentDir:       *torrentDir,
+		BackupDir:        *backupDir,
+		StageDir:         *stageDir,
+		PCSGoBin:         *pcsgoBin,
+	}
+	if pc, err := loadPersistedUIConfig(*configFile); err == nil {
+		if !explicit["manifest"] && pc.ManifestPath != "" {
+			cfg.ManifestPath = pc.ManifestPath
+		}
+		if !explicit["data-root"] && pc.DataRoot != "" {
+			cfg.DataRoot = pc.DataRoot
+		}
+		if !explicit["save-dir"] && pc.SaveDir != "" {
+			cfg.SaveDir = pc.SaveDir
+		}
+		if !explicit["delay"] && pc.Delay != "" {
+			cfg.DefaultDelay = pc.Delay
+		}
+		if !explicit["limit"] && pc.Limit != nil {
+			cfg.DefaultLimit = *pc.Limit
+		}
+		if !explicit["qb-url"] && pc.QBURL != "" {
+			cfg.QBURL = pc.QBURL
+		}
+		if pc.SiteURL != "" {
+			cfg.SiteURL = pc.SiteURL
+		}
 	}
 	fmt.Printf("Deadseed Rescue Go %s Web UI listening on http://%s\n", version, *addr)
 	return http.ListenAndServe(*addr, newWebUIMux(cfg, csrfToken))
@@ -1171,6 +1270,33 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:aut
 .chk{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#334155;cursor:pointer;margin:0}
 .chk input{width:auto;margin:0}
 .errbox{background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:10px 12px;margin-top:12px;font-size:12px}
+.warnbox{background:#fef3c7;border:1px solid #fcd34d;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px;color:#92400e}
+.okbox{background:#ecfdf5;border:1px solid #6ee7b7;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px;color:#065f46}
+.tab-badge{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;background:#fef3c7;color:#92400e}
+.tab-badge.ok{background:#d1fae5;color:#065f46}
+.tab.active .tab-badge{background:rgba(255,255,255,.22);color:#fff}
+.stepper{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:14px}
+@media(max-width:760px){.stepper{grid-template-columns:repeat(2,1fr)}}
+.step-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border:1px solid var(--line);border-radius:10px;background:#fff;cursor:pointer;text-align:left;color:#334155}
+.step-item:hover{background:#f8fafc}
+.step-item.active{border-color:var(--pri);background:#eff6ff;color:#1e3a8a}
+.step-item.done{border-color:#6ee7b7;background:#ecfdf5;color:#065f46}
+.step-num{width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;flex-shrink:0;background:#e2e8f0;color:#334155}
+.step-item.active .step-num{background:var(--pri);color:#fff}
+.step-item.done .step-num{background:var(--ok);color:#fff}
+.step-title{font-size:12px;font-weight:600;line-height:1.25}
+.wiz-pane{display:none}.wiz-pane.active{display:block}
+.guide-list{margin:8px 0 12px;padding-left:20px;font-size:13px;line-height:1.7;color:#334155}
+.guide-list code{background:#f1f5f9;padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+textarea{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:7px;font-size:12px;font-family:ui-monospace,Consolas,monospace;background:#fff;color:var(--ink);resize:vertical}
+textarea:focus{outline:2px solid #93c5fd;border-color:var(--pri)}
+.mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.mode-card{border:1px solid var(--line);border-radius:10px;padding:14px;background:#f8fafc;display:flex;flex-direction:column;gap:8px}
+.mode-card h4{margin:0;font-size:14px}
+.mode-card p{margin:0;font-size:12px;color:#475569;line-height:1.55;flex:1}
+.check-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px;font-size:13px;background:#f8fafc;flex-wrap:wrap}
+.wiz-nav{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line);flex-wrap:wrap}
+.preset-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 </style>
 </head>
 <body>
@@ -1188,10 +1314,159 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:aut
 </header>
 
 <div class="tabs">
+  <button class="tab" data-tab="setup" onclick="switchTab('setup')">设置向导<span id="setupTabBadge" class="tab-badge">检查中</span></button>
   <button class="tab active" data-tab="probe" onclick="switchTab('probe')">秒传命中（闪传获取）</button>
+  <button class="tab" data-tab="seed" onclick="switchTab('seed')">下载校验做种</button>
   <button class="tab" data-tab="share" onclick="switchTab('share')">生成分享链接</button>
   <button class="tab" data-tab="saveanna" onclick="switchTab('saveanna')">101.saveanna.ru 联动</button>
 </div>
+
+<section id="tab-setup" class="panel">
+  <div class="stepper">
+    <button type="button" class="step-item active" data-step="1" onclick="goStep(1)"><span class="step-num" id="sn1">1</span><span class="step-title">登录百度网盘</span></button>
+    <button type="button" class="step-item" data-step="2" onclick="goStep(2)"><span class="step-num" id="sn2">2</span><span class="step-title">准备死种清单</span></button>
+    <button type="button" class="step-item" data-step="3" onclick="goStep(3)"><span class="step-num" id="sn3">3</span><span class="step-title">目录与参数确认</span></button>
+    <button type="button" class="step-item" data-step="4" onclick="goStep(4)"><span class="step-num" id="sn4">4</span><span class="step-title">选择使用模式</span></button>
+    <button type="button" class="step-item" data-step="5" onclick="goStep(5)"><span class="step-num" id="sn5">5</span><span class="step-title">完成与启动</span></button>
+  </div>
+
+  <div class="card wiz-pane active" id="wiz-1">
+    <h3>第 1 步：登录百度网盘（自动打开网页抓取 Cookie）</h3>
+    <div id="wLanWarn" class="warnbox" style="display:none">提示：当前 Web UI 绑定在非回环地址（HTTP 明文），建议仅在可信局域网或 Tailscale 内填写 Cookie。</div>
+    <div id="wCookieState" class="okbox" style="display:none"></div>
+    <div class="card" style="background:#eff6ff;border-color:#bfdbfe;margin-bottom:12px">
+      <h3 style="font-size:14px;color:#1e3a8a;margin-bottom:6px">方式 A（推荐）：自动打开百度网盘网页，登录后自动获取</h3>
+      <p style="margin:0 0 10px;font-size:12px;color:#1e40af;line-height:1.55">将弹出一个<strong>完全独立</strong>的临时浏览器窗口打开 <code>https://pan.baidu.com/</code>（不影响你日常浏览器数据）。你在窗口里用手机扫码、短信或密码登录后，程序会按 BaiduPCS-Go 规则自动提取 <code>.baidu.com</code> 的 <code>BDUSS</code> 与 <code>pan.baidu.com</code> 下的 <code>STOKEN</code>，校验通过后保存并自动关闭窗口。</p>
+      <div class="btns">
+        <button id="btnBrowserLogin" onclick="wizardStartBrowserLogin()">自动打开百度网盘网页登录</button>
+        <button id="btnBrowserCancel" class="danger" style="display:none" onclick="wizardCancelBrowserLogin()">取消 / 关闭登录窗口</button>
+        <button class="ghost" onclick="loadSetup(true)">重新检测当前登录态</button>
+      </div>
+      <div id="wBrowserStatus" style="margin-top:8px;font-size:12px;color:#1e3a8a"></div>
+    </div>
+    <details style="border:1px solid var(--line);border-radius:10px;padding:10px 14px;background:#f8fafc">
+      <summary style="cursor:pointer;font-size:13px;font-weight:600;color:#334155">方式 B（无头 NAS / 手动兜底）：手动粘贴 Cookie 或 BDUSS / STOKEN</summary>
+      <ol class="guide-list" style="margin-top:10px">
+        <li>在浏览器打开并登录 <code>https://pan.baidu.com/</code>。</li>
+        <li>按 <code>F12</code> 打开开发者工具，切换到 <code>Network</code>（网络）或 <code>Application</code> → <code>Cookies</code>。</li>
+        <li>复制 <code>pan.baidu.com</code> 请求头里的整段 <code>Cookie</code>（需包含 <code>BDUSS</code> 和 <code>STOKEN</code>），粘贴到下面输入框即可。</li>
+      </ol>
+      <label for="wCookieRaw">粘贴整段 Cookie（推荐）</label>
+      <textarea id="wCookieRaw" rows="3" placeholder="BDUSS=xxxx; STOKEN=yyyy; ..."></textarea>
+      <div class="row" style="margin-top:8px">
+        <div><label for="wBDUSS">或单独填写 BDUSS</label><input id="wBDUSS" type="password" placeholder="仅在未粘贴整段 Cookie 时使用"></div>
+        <div><label for="wSTOKEN">或单独填写 STOKEN</label><input id="wSTOKEN" type="password" placeholder="建议一并填写，用于分享与转存"></div>
+      </div>
+      <div class="btns" style="margin-top:12px">
+        <button onclick="wizardSaveCookie()">验证并保存 Cookie</button>
+      </div>
+    </details>
+    <div id="wToast1" class="toast"></div>
+    <div class="wiz-nav">
+      <span style="font-size:12px;color:#64748b">仅保存于服务端 <code>0600</code> 权限文件，网页不会回显凭据</span>
+      <button class="alt" onclick="goStep(2)">下一步：准备死种清单 →</button>
+    </div>
+  </div>
+
+  <div class="card wiz-pane" id="wiz-2">
+    <h3>第 2 步：准备死种候选清单（candidates.json）</h3>
+    <div id="wManifestState" class="okbox" style="display:none"></div>
+    <div class="card" style="background:#f8fafc;margin-bottom:12px">
+      <h3 style="font-size:14px">方式 A：连接 qBittorrent 自动扫描生成清单</h3>
+      <div class="controls" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
+        <div><label for="wQBURL">qBittorrent WebUI 地址</label><input id="wQBURL" value="http://127.0.0.1:8080"></div>
+        <div><label for="wQBUser">用户名（未开启验证可留空）</label><input id="wQBUser" autocomplete="off"></div>
+        <div><label for="wQBPass">密码（不落盘保存）</label><input id="wQBPass" type="password" autocomplete="off"></div>
+        <div><label for="wWorkers">并发数 workers</label><input id="wWorkers" type="number" min="1" max="32" value="8"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <div><label for="wScanManifest">输出清单路径</label><input id="wScanManifest" value="candidates.json"></div>
+        <div><label for="wScanHashes">仅扫描指定 BTIH（可选，逗号分隔）</label><input id="wScanHashes" placeholder="留空扫描全部"></div>
+      </div>
+      <div class="btns" style="margin-top:10px">
+        <button class="ghost" onclick="wizardTestQB()">测试 qBittorrent 连接</button>
+        <button id="btnQBScan" onclick="wizardStartScan()">开始扫描生成清单</button>
+      </div>
+      <div id="wScanStatus" style="margin-top:8px;font-size:12px;color:#334155"></div>
+    </div>
+    <div class="card" style="background:#f8fafc;margin-bottom:0">
+      <h3 style="font-size:14px">方式 B：直接使用已有清单文件</h3>
+      <div class="row" style="align-items:end">
+        <div><label for="wManifestPath">已有清单路径（.json）</label><input id="wManifestPath" value="candidates.json"></div>
+        <div style="flex:0 0 auto"><button class="alt" onclick="wizardSaveManifestPath()">应用此清单路径</button></div>
+      </div>
+    </div>
+    <div id="wToast2" class="toast"></div>
+    <div class="wiz-nav">
+      <button class="ghost" onclick="goStep(1)">← 上一步</button>
+      <button class="alt" onclick="goStep(3)">下一步：确认目录与参数 →</button>
+    </div>
+  </div>
+
+  <div class="card wiz-pane" id="wiz-3">
+    <h3>第 3 步：确认本地残片目录与运行参数</h3>
+    <div id="wPreflight"></div>
+    <div class="controls" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr));margin-top:10px">
+      <div><label for="wDataRoot">本地残片根目录 data_root（留空用清单内路径）</label><input id="wDataRoot" placeholder="如 D:\BTData 或 /vol1/1000/annas-archive-seed"></div>
+      <div><label for="wSaveDir">百度网盘保存目录 save_dir</label><input id="wSaveDir" value="/deadseed_rescue"></div>
+      <div><label for="wDelay">请求间隔 delay</label><input id="wDelay" value="800ms"><div class="preset-row"><button type="button" class="pill" onclick="setDelayPreset('400ms')">400ms 较快</button><button type="button" class="pill" onclick="setDelayPreset('800ms')">800ms 稳妥</button><button type="button" class="pill" onclick="setDelayPreset('1500ms')">1500ms 保守</button></div></div>
+      <div><label for="wLimit">默认处理数量 limit（0=全量）</label><input id="wLimit" type="number" min="0" value="0"></div>
+    </div>
+    <div class="btns" style="margin-top:12px">
+      <button onclick="wizardSavePaths()">保存并重新抽检</button>
+      <button id="btnTrial20" class="alt" onclick="wizardTrial20()">先试跑 20 个验证命中率</button>
+    </div>
+    <div id="wToast3" class="toast"></div>
+    <div class="wiz-nav">
+      <button class="ghost" onclick="goStep(2)">← 上一步</button>
+      <button class="alt" onclick="goStep(4)">下一步：选择使用模式 →</button>
+    </div>
+  </div>
+
+  <div class="card wiz-pane" id="wiz-4">
+    <h3>第 4 步：选择使用模式（可选对接 101.saveanna.ru）</h3>
+    <div class="mode-grid">
+      <div class="mode-card">
+        <h4>模式 A：全量秒传获取入盘</h4>
+        <p>把命中的死种文件通过百度闪传（precreate）直接保存到网盘 <code>/deadseed_rescue</code>，零本地写入、不改原始残片，随时可断点续传。</p>
+        <button onclick="switchTab('probe')">前往秒传控制台</button>
+      </div>
+      <div class="mode-card">
+        <h4>模式 B：生成并分发分享链接</h4>
+        <p>从已命中的记录批量生成百度分享链接、提取码与不含账号信息的 <code>.deadseed.json</code> 清单，方便他人用自己账号转存。</p>
+        <button class="alt" onclick="switchTab('share')">前往生成分享链接</button>
+      </div>
+      <div class="mode-card">
+        <h4>模式 C：对接 101.saveanna.ru</h4>
+        <p>查询已通过审核的网盘替代链接，或提交你生成的百度分享链接。无需邮箱/验证码，可匿名提交，也可一键注册站点密钥管理历史分享。</p>
+        <div class="btns">
+          <button class="ghost" onclick="wizardRegisterSite()">一键注册站点密钥</button>
+          <button class="alt" onclick="switchTab('saveanna')">前往站点联动</button>
+        </div>
+      </div>
+    </div>
+    <div id="wToast4" class="toast"></div>
+    <div class="wiz-nav">
+      <button class="ghost" onclick="goStep(3)">← 上一步</button>
+      <button class="alt" onclick="goStep(5)">下一步：完成与总览 →</button>
+    </div>
+  </div>
+
+  <div class="card wiz-pane" id="wiz-5">
+    <h3>第 5 步：设置完成总览</h3>
+    <div id="wSummary"></div>
+    <div class="btns" style="margin-top:14px">
+      <button id="btnWizRunAll" onclick="wizardStartFull()">启动全量秒传（limit=0）</button>
+      <button class="alt" onclick="switchTab('probe')">进入秒传控制台</button>
+      <button class="ghost" onclick="goStep(1)">重新从第 1 步检查</button>
+    </div>
+    <div id="wToast5" class="toast"></div>
+    <div class="wiz-nav">
+      <button class="ghost" onclick="goStep(4)">← 上一步</button>
+      <span style="font-size:12px;color:#64748b">随时可点击顶部「设置向导」修改参数或更换 Cookie</span>
+    </div>
+  </div>
+</section>
 
 <section id="tab-probe" class="panel active">
   <div class="card">
@@ -1261,6 +1536,65 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:aut
   </div>
 </section>
 
+<section id="tab-seed" class="panel">
+  <div class="card">
+    <h3>下载校验与回写做种（兼容 BaiduPCS-Go + 流式 MD5 + 内部片 SHA1 + 熔断）</h3>
+    <div id="sdMeta" class="meta">配置加载中…</div>
+    <div class="controls" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+      <div><label for="sdLimit">本次数量 limit（0=全量）</label><input id="sdLimit" type="number" min="0" value="0"></div>
+      <div><label for="sdMaxErr">连续错误熔断阈值</label><input id="sdMaxErr" type="number" min="0" value="10"></div>
+      <div style="display:flex;flex-direction:column;gap:6px;font-size:12px">
+        <label class="chk"><input type="checkbox" id="sdSkipPre" checked>跳过秒传（直下网盘已有文件）</label>
+        <label class="chk"><input type="checkbox" id="sdReplace" checked>校验通过后备份并原子替换</label>
+        <label class="chk"><input type="checkbox" id="sdRecheck" checked>按种子触发 qBittorrent recheck</label>
+      </div>
+      <div class="btns">
+        <button id="btnSeedStart" onclick="startSeed()">启动 / 续传下载</button>
+        <button id="btnSeedStop" class="danger" onclick="stopSeed()">停止下载</button>
+        <button class="ghost" onclick="loadSeedStatus()">刷新</button>
+      </div>
+    </div>
+    <div id="sdToast" class="toast"></div>
+  </div>
+  <div class="card">
+    <div class="prog-head">
+      <div class="prog-big" id="sdProgText">0 / 0 (0.00%)</div>
+      <div class="prog-sub" id="sdProgMeta">等待数据…</div>
+    </div>
+    <div class="bar-wrap"><div class="bar-fill" id="sdBarFill"></div></div>
+    <div class="grid">
+      <div class="stat hit"><div class="k">已救活（RESCUED）</div><div class="v" id="sdRescued">0</div><div class="s" id="sdRescuedBytes">0 GB</div></div>
+      <div class="stat"><div class="k">已救活种子数</div><div class="v" id="sdTorrents">0</div><div class="s" id="sdTotalTorrents">总种子 0</div></div>
+      <div class="stat err"><div class="k">错误（ERROR）</div><div class="v" id="sdErr">0</div><div class="s" id="sdCB">熔断：正常</div></div>
+      <div class="stat skip"><div class="k">下载速率</div><div class="v" id="sdRate">—</div><div class="s" id="sdSpeed">文件/分钟 —</div></div>
+    </div>
+    <div id="sdErrBox" class="errbox" style="display:none"></div>
+  </div>
+  <div class="card">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <strong style="margin-right:4px">最近救援记录</strong>
+        <button class="pill active" data-sdst="ALL" onclick="setSeedFilter('ALL')">全部</button>
+        <button class="pill" data-sdst="RESCUED" onclick="setSeedFilter('RESCUED')">RESCUED</button>
+        <button class="pill" data-sdst="ERROR" onclick="setSeedFilter('ERROR')">ERROR</button>
+      </div>
+      <div class="toolbar-right">
+        <input id="sdQ" placeholder="搜索文件名 / MD5 / BTIH" style="width:200px" oninput="loadSeedStatus()">
+      </div>
+    </div>
+    <div class="table-wrap" style="max-height:380px">
+      <table>
+        <thead><tr><th>状态</th><th>大小</th><th>文件</th><th>内部片 SHA1</th><th>信息</th><th>时间</th></tr></thead>
+        <tbody id="sdBody"><tr><td colspan="6" style="color:#64748b">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card">
+    <h3>下载日志尾</h3>
+    <pre id="sdLogOut">（暂无日志输出）</pre>
+  </div>
+</section>
+
 <section id="tab-share" class="panel">
   <div class="card">
     <h3>从已命中记录生成分享链接 &amp; .deadseed.json 清单</h3>
@@ -1317,11 +1651,18 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:aut
 <script>
 var CSRF='__CSRF_TOKEN__';
 var curFilter='ALL';
+var curSeedFilter='ALL';
 var pollTimer=null;
 var filterTimer=null;
+var scanTimer=null;
+var blTimer=null;
 var cfgLoaded=false;
+var setupAutoDone=false;
+var curStep=1;
 var lastQuotaFree=0;
 var lastShare=null;
+var lastSetup=null;
+var lastProcRunning=false;
 
 function el(id){return document.getElementById(id);}
 function csrfH(){return {'Content-Type':'application/json','X-CSRF-Token':CSRF};}
@@ -1352,6 +1693,239 @@ function switchTab(name){
   var panels=document.querySelectorAll('.panel');
   for(var j=0;j<panels.length;j++)panels[j].classList.toggle('active',panels[j].id==='tab-'+name);
 }
+function goStep(n){
+  curStep=n;
+  var items=document.querySelectorAll('.step-item');
+  for(var i=0;i<items.length;i++){
+    var s=parseInt(items[i].getAttribute('data-step'),10);
+    items[i].classList.toggle('active',s===n);
+  }
+  var panes=document.querySelectorAll('.wiz-pane');
+  for(var j=0;j<panes.length;j++)panes[j].classList.toggle('active',panes[j].id==='wiz-'+n);
+}
+function setDelayPreset(v){el('wDelay').value=v;}
+function makeCheckRow(label,val,ok,warn){
+  var row=document.createElement('div');row.className='check-row';
+  var left=document.createElement('div');
+  var tag=document.createElement('span');
+  tag.className='tag '+(ok?'HIT':(warn?'SKIP':'ERROR'));
+  tag.textContent=ok?'已就绪':(warn?'建议检查':'待配置');
+  left.appendChild(tag);
+  left.appendChild(document.createTextNode('  '+label));
+  var right=document.createElement('span');right.style.fontFamily='ui-monospace,Consolas,monospace';right.style.fontSize='12px';right.textContent=val;
+  row.appendChild(left);row.appendChild(right);
+  return row;
+}
+async function loadSetup(force){
+  try{
+    var r=await fetch('/api/setup/status'+(force?'?refresh=1':''));
+    var j=await r.json();
+    lastSetup=j;
+    renderSetup(j);
+    if(!setupAutoDone){
+      setupAutoDone=true;
+      if(!j.complete){
+        switchTab('setup');
+        goStep(j.next_step||1);
+      }
+    }
+  }catch(e){}
+}
+function renderSetup(j){
+  var badge=el('setupTabBadge');
+  if(j.complete){badge.textContent='已就绪';badge.className='tab-badge ok';}
+  else{badge.textContent='待设置 '+(j.completed_steps||0)+'/'+(j.required_steps||3);badge.className='tab-badge';}
+
+  var ck=j.cookie||{}, mf=j.manifest||{}, pa=j.paths||{}, sa=j.saveanna||{};
+  el('wLanWarn').style.display=j.loopback_only?'none':'block';
+
+  var stepDone={1:!!ck.ok,2:!!mf.ok,3:!!pa.ok,4:!!j.complete,5:!!j.complete};
+  var items=document.querySelectorAll('.step-item');
+  for(var i=0;i<items.length;i++){
+    var s=parseInt(items[i].getAttribute('data-step'),10);
+    items[i].classList.toggle('done',!!stepDone[s]&&s!==curStep);
+    var num=el('sn'+s);
+    if(num)num.textContent=stepDone[s]?'✓':String(s);
+  }
+
+  var cs=el('wCookieState');
+  if(ck.ok){
+    cs.style.display='block';
+    cs.textContent='当前已登录：'+(ck.uname||('uk='+ck.uk))+(ck.stoken?'（含 STOKEN）':'（无 STOKEN，分享/转存可能受限）')+(ck.quota_total?(' · 剩余 '+fmtBytes(ck.quota_free)+' / '+fmtBytes(ck.quota_total)):'');
+  }else{
+    cs.style.display='none';
+  }
+
+  var ms=el('wManifestState');
+  if(mf.ok){
+    ms.style.display='block';
+    ms.textContent='当前清单就绪：'+mf.path+' · 共 '+mf.total+' 个文件 / '+mf.total_torrents+' 个种子 / '+fmtBytes(mf.total_bytes);
+  }else{
+    ms.style.display='none';
+  }
+
+  if(el('wScanManifest').dataset.dirty!=='1'&&mf.path)el('wScanManifest').value=mf.path;
+  if(el('wManifestPath').dataset.dirty!=='1'&&mf.path)el('wManifestPath').value=mf.path;
+  if(el('wQBURL').dataset.dirty!=='1'&&pa.qb_url)el('wQBURL').value=pa.qb_url;
+  if(el('wDataRoot').dataset.dirty!=='1')el('wDataRoot').value=pa.data_root||'';
+  if(el('wSaveDir').dataset.dirty!=='1'&&pa.save_dir)el('wSaveDir').value=pa.save_dir;
+  if(el('wDelay').dataset.dirty!=='1'&&pa.delay)el('wDelay').value=pa.delay;
+  if(el('wLimit').dataset.dirty!=='1'&&pa.limit!==undefined)el('wLimit').value=pa.limit;
+
+  var sc=mf.scan||{};
+  var ss=el('wScanStatus');
+  if(sc.running){
+    el('btnQBScan').disabled=true;
+    ss.textContent='正在扫描 qBittorrent 死种并写入 '+sc.manifest_path+' …（请稍候）';
+    if(!scanTimer)scanTimer=setTimeout(function(){scanTimer=null;loadSetup(false);},2000);
+  }else{
+    el('btnQBScan').disabled=false;
+    if(sc.error)ss.textContent='上次扫描失败：'+sc.error;
+    else if(sc.finished_at)ss.textContent='上次扫描完成：共发现 '+sc.count+' 个可救候选文件，已写入 '+sc.manifest_path;
+    else ss.textContent='';
+  }
+
+  var pf=el('wPreflight');pf.textContent='';
+  var smp=pa.sample||{};
+  var smpTxt=smp.checked>0?(smp.found+'/'+smp.checked+' 个抽检文件存在'+(smp.first_missing?'（缺失示例：'+smp.first_missing+'）':'')):'尚未抽检（请先完成第 2 步）';
+  pf.appendChild(makeCheckRow('百度网盘剩余空间 vs 清单总大小',ck.ok?('剩余 '+fmtBytes(ck.quota_free)+' / 需要 '+fmtBytes(mf.total_bytes)): '请先登录百度网盘',!!ck.ok&&!!pa.enough_space,!!ck.ok&&!pa.enough_space));
+  pf.appendChild(makeCheckRow('候选清单文件',mf.ok?(mf.total+' 个文件'):(mf.error||'未找到清单'),!!mf.ok,false));
+  pf.appendChild(makeCheckRow('本地残片目录抽检',smpTxt,smp.checked>0&&smp.missing===0,smp.checked>0&&smp.found>0&&smp.missing>0));
+
+  var sum=el('wSummary');sum.textContent='';
+  sum.appendChild(makeCheckRow('1. 百度网盘 Cookie',ck.ok?((ck.uname||('uk='+ck.uk))+' · 剩余 '+fmtBytes(ck.quota_free)):(ck.error||'未配置'),!!ck.ok,false));
+  sum.appendChild(makeCheckRow('2. 死种候选清单',mf.ok?(mf.path+' ('+mf.total+' 个 / '+fmtBytes(mf.total_bytes)+')'):'未就绪',!!mf.ok,false));
+  sum.appendChild(makeCheckRow('3. 目录与参数',pa.save_dir+' · delay='+pa.delay+' · '+(smp.checked>0?('抽检 '+smp.found+'/'+smp.checked):'未抽检'),!!pa.ok,false));
+  sum.appendChild(makeCheckRow('4. 101.saveanna.ru（可选）',(sa.site_url||'https://101.saveanna.ru')+' · 目录 '+(sa.default_pan_dir||'/deadseed_rescue'),true,false));
+  el('btnWizRunAll').disabled=!j.complete||lastProcRunning;
+}
+async function loadBrowserLogin(){
+  try{
+    var r=await fetch('/api/setup/browser-login/status');
+    var j=await r.json();
+    var btn=el('btnBrowserLogin');
+    var cancelBtn=el('btnBrowserCancel');
+    var st=el('wBrowserStatus');
+    if(!j.available){
+      btn.disabled=true;
+      cancelBtn.style.display='none';
+      if(!j.loopback_only)st.textContent='当前为非本机回环访问，出于安全限制已禁用远程弹窗，请展开下方「方式 B」手动粘贴 Cookie。';
+      else st.textContent='本机未检测到 Edge / Chrome 浏览器，请展开下方「方式 B」手动粘贴 Cookie。';
+      return;
+    }
+    btn.disabled=!!j.running;
+    btn.textContent=j.running?'等待登录中…':('自动打开 '+j.browser_name+' 登录百度网盘');
+    cancelBtn.style.display=j.running?'inline-block':'none';
+    if(j.state==='success'){
+      st.textContent='✓ '+(j.message||'登录成功')+'：'+(j.uname||('uk='+j.uk))+(j.quota_total?(' · 剩余 '+fmtBytes(j.quota_free)):'');
+      toast('wToast1','已自动获取并验证保存 Cookie：'+(j.uname||('uk='+j.uk)),false);
+      await loadBaidu(true);
+      await loadSetup(false);
+      return;
+    }
+    if(j.error)st.textContent='✗ '+j.error;
+    else st.textContent=j.message||'';
+    if(j.running){
+      if(blTimer)clearTimeout(blTimer);
+      blTimer=setTimeout(function(){blTimer=null;loadBrowserLogin();},1200);
+    }
+  }catch(e){}
+}
+async function wizardStartBrowserLogin(){
+  try{
+    el('wToast1').className='toast';
+    var r=await fetch('/api/setup/browser-login/start',{method:'POST',headers:csrfH(),body:'{}'});
+    var j=await r.json();
+    if(!r.ok){toast('wToast1',j.error||'启动失败',true);return;}
+    loadBrowserLogin();
+  }catch(e){toast('wToast1','请求失败: '+e,true);}
+}
+async function wizardCancelBrowserLogin(){
+  try{
+    await fetch('/api/setup/browser-login/cancel',{method:'POST',headers:csrfH(),body:'{}'});
+    if(blTimer){clearTimeout(blTimer);blTimer=null;}
+    setTimeout(loadBrowserLogin,300);
+  }catch(e){}
+}
+async function wizardSaveCookie(){
+  try{
+    var r=await fetch('/api/setup/cookie',{method:'POST',headers:csrfH(),body:JSON.stringify({cookie:el('wCookieRaw').value.trim(),bduss:el('wBDUSS').value.trim(),stoken:el('wSTOKEN').value.trim()})});
+    var j=await r.json();
+    if(!r.ok){toast('wToast1',j.error||'验证失败',true);return;}
+    el('wCookieRaw').value='';el('wBDUSS').value='';el('wSTOKEN').value='';
+    toast('wToast1','验证成功并已保存：'+(j.uname||('uk='+j.uk))+'（剩余 '+fmtBytes(j.quota_free)+'）',false);
+    await loadBaidu(true);
+    await loadSetup(false);
+  }catch(e){toast('wToast1','请求失败: '+e,true);}
+}
+async function wizardTestQB(){
+  try{
+    var r=await fetch('/api/setup/qb-test',{method:'POST',headers:csrfH(),body:JSON.stringify({qb_url:el('wQBURL').value.trim(),qb_user:el('wQBUser').value.trim(),qb_pass:el('wQBPass').value})});
+    var j=await r.json();
+    if(!r.ok){toast('wToast2',j.error||'连接失败',true);return;}
+    toast('wToast2','qBittorrent 连接成功（版本 '+j.version+'）',false);
+  }catch(e){toast('wToast2','请求失败: '+e,true);}
+}
+async function wizardStartScan(){
+  try{
+    var r=await fetch('/api/setup/scan',{method:'POST',headers:csrfH(),body:JSON.stringify({qb_url:el('wQBURL').value.trim(),qb_user:el('wQBUser').value.trim(),qb_pass:el('wQBPass').value,manifest:el('wScanManifest').value.trim(),workers:parseInt(el('wWorkers').value||'8',10)||8,hashes:el('wScanHashes').value.trim()})});
+    var j=await r.json();
+    if(!r.ok){toast('wToast2',j.error||'启动扫描失败',true);return;}
+    toast('wToast2','已启动后台扫描，正在自动刷新进度…',false);
+    loadSetup(false);
+  }catch(e){toast('wToast2','请求失败: '+e,true);}
+}
+async function wizardSaveManifestPath(){
+  try{
+    var r=await fetch('/api/setup/config',{method:'POST',headers:csrfH(),body:JSON.stringify({manifest:el('wManifestPath').value.trim()})});
+    var j=await r.json();
+    if(!r.ok){toast('wToast2',j.error||'保存失败',true);return;}
+    el('wManifestPath').dataset.dirty='';el('wScanManifest').dataset.dirty='';
+    toast('wToast2','已更新清单路径：'+j.config.manifest,false);
+    await loadSetup(false);await loadStatus();
+  }catch(e){toast('wToast2','请求失败: '+e,true);}
+}
+async function wizardSavePaths(){
+  try{
+    var body={data_root:el('wDataRoot').value.trim(),save_dir:el('wSaveDir').value.trim(),delay:el('wDelay').value.trim(),limit:parseInt(el('wLimit').value||'0',10)||0};
+    var r=await fetch('/api/setup/config',{method:'POST',headers:csrfH(),body:JSON.stringify(body)});
+    var j=await r.json();
+    if(!r.ok){toast('wToast3',j.error||'保存失败',true);return false;}
+    ['wDataRoot','wSaveDir','wDelay','wLimit'].forEach(function(id){el(id).dataset.dirty='';});
+    el('pSaveDir').value=j.config.save_dir;el('pDelay').value=j.config.delay;el('pLimit').value=j.config.limit;
+    toast('wToast3','已保存参数并重新完成抽检',false);
+    await loadSetup(false);await loadStatus();
+    return true;
+  }catch(e){toast('wToast3','请求失败: '+e,true);return false;}
+}
+async function wizardTrial20(){
+  if(!(await wizardSavePaths()))return;
+  try{
+    var r=await fetch('/api/probe/start',{method:'POST',headers:csrfH(),body:JSON.stringify({limit:20,delay:el('wDelay').value.trim(),save_dir:el('wSaveDir').value.trim()})});
+    var j=await r.json();
+    if(!r.ok){toast('wToast3',j.error||'试跑启动失败',true);return;}
+    toast('probeToast','已启动 20 个试跑任务（PID '+j.process.pid+'）',false);
+    switchTab('probe');loadStatus();
+  }catch(e){toast('wToast3','请求失败: '+e,true);}
+}
+async function wizardRegisterSite(){
+  try{
+    var r=await fetch('/api/saveanna/register',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:el('site').value.trim()})});
+    var j=await r.json();
+    if(!r.ok){toast('wToast4',j.error||'注册失败',true);return;}
+    if(j.key)el('key').value=j.key;
+    toast('wToast4','注册成功，密钥已自动填入「101.saveanna.ru 联动」页（请自行妥善备份）',false);
+  }catch(e){toast('wToast4','请求失败: '+e,true);}
+}
+async function wizardStartFull(){
+  try{
+    var r=await fetch('/api/probe/start',{method:'POST',headers:csrfH(),body:JSON.stringify({limit:0,delay:el('wDelay').value.trim()||'800ms',save_dir:el('wSaveDir').value.trim()||'/deadseed_rescue'})});
+    var j=await r.json();
+    if(!r.ok){toast('wToast5',j.error||'启动失败',true);return;}
+    toast('probeToast','已启动全量秒传任务（PID '+j.process.pid+'）',false);
+    switchTab('probe');loadStatus();
+  }catch(e){toast('wToast5','请求失败: '+e,true);}
+}
 function setFilter(st){
   curFilter=st;
   var btns=document.querySelectorAll('.pill');
@@ -1364,7 +1938,92 @@ function scheduleFilter(){
 }
 function syncPoll(){
   if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
-  if(el('autoPoll').checked)pollTimer=setInterval(loadStatus,3000);
+  if(el('autoPoll').checked)pollTimer=setInterval(function(){loadStatus();loadSeedStatus();},3000);
+}
+function setSeedFilter(st){
+  curSeedFilter=st;
+  var btns=document.querySelectorAll('[data-sdst]');
+  for(var i=0;i<btns.length;i++)btns[i].classList.toggle('active',btns[i].getAttribute('data-sdst')===st);
+  loadSeedStatus();
+}
+async function loadSeedStatus(){
+  try{
+    var q=el('sdQ').value||'';
+    var r=await fetch('/api/seed/status?tail=50&status='+encodeURIComponent(curSeedFilter)+'&q='+encodeURIComponent(q));
+    var j=await r.json();
+    renderSeedStatus(j);
+  }catch(e){}
+}
+function renderSeedStatus(j){
+  var p=j.process||{}, s=j.stats||{}, cfg=j.config||{};
+  el('btnSeedStart').disabled=!!p.running;
+  el('btnSeedStop').disabled=!p.running;
+  var meta=el('sdMeta');meta.textContent='';
+  [['清单',cfg.manifest||'—'],['账本',cfg.state||'—'],['种子目录',cfg.torrent_dir||'未指定'],['备份目录',cfg.backup_dir||'未启用'],['BaiduPCS-Go',cfg.pcsgo_bin||'未配置(直连dlink)']].forEach(function(pair){
+    var sp=document.createElement('span');sp.appendChild(document.createTextNode(pair[0]+' '));
+    var cd=document.createElement('code');cd.textContent=pair[1];sp.appendChild(cd);meta.appendChild(sp);
+  });
+  var pct=(Number(s.percent)||0).toFixed(2);
+  var c=s.counts||{};
+  el('sdProgText').textContent=(c.RESCUED||0)+' / '+(s.total||0)+' ('+pct+'%)';
+  el('sdBarFill').style.width=Math.min(100,Math.max(0,Number(s.percent)||0))+'%';
+  var parts=['剩余 '+(s.remaining||0)];
+  if(s.eta_sec>0)parts.push('ETA '+fmtDur(s.eta_sec));
+  if(s.last_ts>0)parts.push('最新 '+fmtTS(s.last_ts)+' (lag '+s.lag_sec+'s)');
+  if(p.running)parts.push('Go 进程运行中 PID '+p.pid);
+  el('sdProgMeta').textContent=parts.join(' · ');
+  el('sdRescued').textContent=c.RESCUED||0;
+  el('sdRescuedBytes').textContent=fmtBytes(s.rescued_bytes||0)+' / '+fmtBytes(s.total_bytes||0);
+  el('sdTorrents').textContent=s.torrents_rescued||0;
+  el('sdTotalTorrents').textContent='总种子 '+(s.total_torrents||0);
+  el('sdErr').textContent=c.ERROR||0;
+  el('sdCB').textContent=s.circuit_broken?'熔断：已触发！':'熔断：正常';
+  el('sdRate').textContent=s.bytes_per_sec>0?(fmtBytes(s.bytes_per_sec)+'/s'):'—';
+  el('sdSpeed').textContent=s.speed_per_min>0?('速度 '+s.speed_per_min.toFixed(1)+' 个/分'):'速度 —';
+  var eb=el('sdErrBox'), es=s.errors||[];
+  if(es.length>0){
+    eb.style.display='block';eb.textContent='';
+    var t=document.createElement('strong');t.textContent='错误汇总：';eb.appendChild(t);
+    es.forEach(function(it){var d=document.createElement('div');d.textContent=it.count+'x ['+it.status+'] '+it.message;eb.appendChild(d);});
+  }else{eb.style.display='none';}
+  var tb=el('sdBody');tb.textContent='';
+  var recs=s.recent||[];
+  if(recs.length===0){
+    var tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=6;td.style.color='#64748b';td.textContent='暂无救援记录';tr.appendChild(td);tb.appendChild(tr);
+  }else{
+    recs.forEach(function(rec){
+      var tr=document.createElement('tr');
+      var tdS=document.createElement('td'),tag=document.createElement('span');
+      tag.className='tag '+(rec.status||'');tag.textContent=rec.status||'—';tdS.appendChild(tag);tr.appendChild(tdS);
+      var tdSz=document.createElement('td');tdSz.className='mono';tdSz.textContent=fmtBytes(rec.size||0);tr.appendChild(tdSz);
+      var tdF=document.createElement('td');tdF.className='path';tdF.textContent=rec.file||rec.content_md5||'—';tr.appendChild(tdF);
+      var tdP=document.createElement('td');tdP.className='mono';tdP.textContent=rec.verified_pieces||'—';tr.appendChild(tdP);
+      var tdM=document.createElement('td');tdM.textContent=rec.message||(rec.md5_ok?'MD5 OK':'');tr.appendChild(tdM);
+      var tdT=document.createElement('td');tdT.className='mono';tdT.textContent=fmtTS(rec.timestamp);tr.appendChild(tdT);
+      tb.appendChild(tr);
+    });
+  }
+  var logs=j.log_tail||[];
+  el('sdLogOut').textContent=logs.length?logs.join('\n'):'（暂无日志输出）';
+}
+async function startSeed(){
+  try{
+    var body={limit:parseInt(el('sdLimit').value||'0',10)||0,max_consec_errors:parseInt(el('sdMaxErr').value||'10',10)||0,skip_precreate:el('sdSkipPre').checked,replace:el('sdReplace').checked,recheck:el('sdRecheck').checked};
+    var r=await fetch('/api/seed/start',{method:'POST',headers:csrfH(),body:JSON.stringify(body)});
+    var j=await r.json();
+    if(!r.ok){toast('sdToast',j.error||'启动失败',true);return;}
+    toast('sdToast','已启动下载救援（PID '+j.process.pid+'）',false);
+    loadSeedStatus();
+  }catch(e){toast('sdToast','请求失败: '+e,true);}
+}
+async function stopSeed(){
+  try{
+    var r=await fetch('/api/seed/stop',{method:'POST',headers:csrfH(),body:'{}'});
+    var j=await r.json();
+    if(!r.ok){toast('sdToast',j.error||'停止失败',true);return;}
+    toast('sdToast','已停止下载救援（PID '+j.stopped_pid+'）',false);
+    loadSeedStatus();
+  }catch(e){toast('sdToast','请求失败: '+e,true);}
 }
 
 async function loadBaidu(force){
@@ -1417,8 +2076,11 @@ function renderStatus(j){
     pb.className='badge stop';
     pb.appendChild(document.createTextNode('已停止'));
   }
+  lastProcRunning=!!p.running;
   el('btnStart').disabled=!!p.running;
   el('btnStop').disabled=!p.running;
+  if(el('btnWizRunAll')&&lastSetup)el('btnWizRunAll').disabled=!lastSetup.complete||lastProcRunning;
+  if(el('btnTrial20'))el('btnTrial20').disabled=lastProcRunning;
 
   var meta=el('cfgMeta');meta.textContent='';
   var pairs=[
@@ -1547,8 +2209,14 @@ async function reg(){var r=await fetch('/api/saveanna/register',{method:'POST',h
 async function fetchShares(){var r=await fetch('/api/saveanna/fetch',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:el('site').value,btih:el('btih').value})});out('out',await r.json());}
 async function submitShare(){var r=await fetch('/api/saveanna/submit',{method:'POST',headers:csrfH(),body:JSON.stringify({site_url:el('site').value,key:el('key').value,btih:el('btih').value,share_url:el('shareurl').value,pwd:el('pwd').value,pan_dir:el('pandir').value})});out('out',await r.json());}
 
+['wScanManifest','wManifestPath','wQBURL','wDataRoot','wSaveDir','wDelay','wLimit'].forEach(function(id){
+  var n=el(id);if(n)n.addEventListener('input',function(){n.dataset.dirty='1';});
+});
 loadBaidu(false);
+loadSetup(false);
+loadBrowserLogin();
 loadStatus();
+loadSeedStatus();
 syncPoll();
 </script>
 </body>

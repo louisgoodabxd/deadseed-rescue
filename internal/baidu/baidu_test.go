@@ -129,6 +129,9 @@ func TestGetBDSTokenAndDlinkRiskError(t *testing.T) {
 	if err == nil || !IsDownloadRiskError(err) {
 		t.Fatalf("expected risk error 31326, got %v", err)
 	}
+	if !IsDownloadVerifyError(newErr("errno=9019 errmsg=need verify")) {
+		t.Fatal("expected IsDownloadVerifyError for 9019")
+	}
 }
 
 func TestRequestJSONUseNumberPrecision(t *testing.T) {

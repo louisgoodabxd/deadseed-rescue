@@ -238,6 +238,22 @@ func (m *TorrentMeta) FindFile(rel string) *TorrentFile {
 			return &m.Files[i]
 		}
 	}
+	if m.IsMultiFile && m.Name != "" {
+		prefix := normalizeRel(m.Name) + "/"
+		if strings.HasPrefix(norm, prefix) {
+			stripped := strings.TrimPrefix(norm, prefix)
+			for i := range m.Files {
+				if m.Files[i].Path == stripped {
+					return &m.Files[i]
+				}
+			}
+		}
+		for i := range m.Files {
+			if prefix+m.Files[i].Path == norm {
+				return &m.Files[i]
+			}
+		}
+	}
 	return nil
 }
 
@@ -400,7 +416,35 @@ type OwnedSpanResult struct {
 	SliceOk     bool
 	OkPieces    int
 	TotalPieces int
+	InsideOk    int
+	InsideTotal int
 	FileSize    int64
+}
+
+type InsideVerifyResult struct {
+	OK          bool
+	SizeOK      bool
+	MD5OK       bool
+	ActualMD5   string
+	InsideOk    int
+	InsideTotal int
+	FileSize    int64
+	Reason      string
+}
+
+// ComputeFileMD5 streams the full file MD5 using a fixed 1 MiB buffer.
+func ComputeFileMD5(localPath string) (string, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := md5.New()
+	buf := make([]byte, 1<<20)
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // InspectOwnedSpans streams each piece via SectionReader+hash (no whole-piece buffer held).
@@ -422,12 +466,15 @@ func InspectOwnedSpans(meta *TorrentMeta, entry TorrentFile, localPath string, v
 	plen := meta.PieceLength
 	goff := entry.Offset
 	gend := goff + entry.Size
+	torrentTotal := meta.TotalSize()
 	pFirst := goff / plen
 	pLast := (gend - 1) / plen
 	totalPieces := int(pLast - pFirst + 1)
 	var spans []OwnedSpan
 	var runStart int64 = -1
 	okCount := 0
+	insideOk := 0
+	insideTotal := 0
 	sliceTarget := min64(SliceBytes, entry.Size)
 
 	f, err := os.Open(localPath)
@@ -439,16 +486,22 @@ func InspectOwnedSpans(meta *TorrentMeta, entry TorrentFile, localPath string, v
 
 	for pi := pFirst; pi <= pLast; pi++ {
 		gs := pi * plen
-		ge := min64(gs+plen, gend)
+		// Use full torrent total size so trailing cross-file boundary pieces
+		// are never truncated and mis-classified as strictly inside this file.
+		ge := min64(gs+plen, torrentTotal)
 		fs := max64(gs, goff) - goff
-		fe := ge - goff
+		fe := min64(ge, gend) - goff
 		ok := false
-		if gs >= goff && ge <= gend && fe <= actualSize && pi < int64(len(meta.Pieces)) {
-			need := ge - gs
-			sr := io.NewSectionReader(f, fs, need)
-			h := sha1.New()
-			if _, err := io.CopyBuffer(h, sr, buf); err == nil && bytes.Equal(h.Sum(nil), meta.Pieces[pi]) {
-				ok = true
+		if gs >= goff && ge <= gend && pi < int64(len(meta.Pieces)) {
+			insideTotal++
+			if fe <= actualSize {
+				need := ge - gs
+				sr := io.NewSectionReader(f, fs, need)
+				h := sha1.New()
+				if _, err := io.CopyBuffer(h, sr, buf); err == nil && bytes.Equal(h.Sum(nil), meta.Pieces[pi]) {
+					ok = true
+					insideOk++
+				}
 			}
 		}
 		if ok {
@@ -478,7 +531,54 @@ func InspectOwnedSpans(meta *TorrentMeta, entry TorrentFile, localPath string, v
 	if spans == nil {
 		spans = []OwnedSpan{}
 	}
-	return OwnedSpanResult{Spans: spans, SliceOk: sliceOk, OkPieces: okCount, TotalPieces: totalPieces, FileSize: entry.Size}, nil
+	return OwnedSpanResult{
+		Spans: spans, SliceOk: sliceOk,
+		OkPieces: okCount, TotalPieces: totalPieces,
+		InsideOk: insideOk, InsideTotal: insideTotal,
+		FileSize: entry.Size,
+	}, nil
+}
+
+// VerifyFileInside performs constant-memory verification of a downloaded file:
+// exact size + optional full-file MD5 + SHA1 of all pieces strictly inside [offset, offset+size].
+// Multi-file cross-boundary pieces are excluded so complete files never false-fail.
+func VerifyFileInside(meta *TorrentMeta, entry TorrentFile, localPath, expectedMD5 string) (InsideVerifyResult, error) {
+	fi, err := os.Stat(localPath)
+	if err != nil {
+		return InsideVerifyResult{}, err
+	}
+	res := InsideVerifyResult{FileSize: entry.Size, MD5OK: true}
+	if fi.Size() != entry.Size {
+		res.Reason = fmt.Sprintf("size mismatch: got %d want %d", fi.Size(), entry.Size)
+		return res, nil
+	}
+	res.SizeOK = true
+	if exp := strings.ToLower(strings.TrimSpace(expectedMD5)); IsMD5Hex(exp) {
+		actual, err := ComputeFileMD5(localPath)
+		if err != nil {
+			return InsideVerifyResult{}, err
+		}
+		res.ActualMD5 = actual
+		if actual != exp {
+			res.MD5OK = false
+			res.Reason = fmt.Sprintf("md5 mismatch: got %s want %s", actual, exp)
+			return res, nil
+		}
+	}
+	if meta != nil {
+		span, err := InspectOwnedSpans(meta, entry, localPath, true)
+		if err != nil {
+			return InsideVerifyResult{}, err
+		}
+		res.InsideOk = span.InsideOk
+		res.InsideTotal = span.InsideTotal
+		if span.InsideOk != span.InsideTotal {
+			res.Reason = fmt.Sprintf("inside piece SHA1 mismatch (%d/%d)", span.InsideOk, span.InsideTotal)
+			return res, nil
+		}
+	}
+	res.OK = true
+	return res, nil
 }
 
 func ComputeSliceMD5(localPath string, size int64) (string, error) {
