@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -15,11 +16,14 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"deadseed-rescue/internal/baidu"
@@ -1104,9 +1108,178 @@ func newWebUIMux(cfg webUIConfig, csrfToken string) http.Handler {
 	return mux
 }
 
+func openSystemBrowser(rawURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	default:
+		cmd = exec.Command("xdg-open", rawURL)
+	}
+	return cmd.Start()
+}
+
+func findLocalPCSGo(baseDir string) string {
+	names := []string{"BaiduPCS-Go"}
+	if runtime.GOOS == "windows" {
+		names = []string{"BaiduPCS-Go.exe", "BaiduPCS-Go"}
+	}
+	dirs := []string{baseDir, filepath.Join(baseDir, "bin")}
+	for _, d := range dirs {
+		for _, n := range names {
+			p := filepath.Join(d, n)
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func listenLoopbackWithFallback(startPort, maxTries int) (net.Listener, string, error) {
+	if maxTries <= 0 {
+		maxTries = 16
+	}
+	var lastErr error
+	for i := 0; i < maxTries; i++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", startPort+i)
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			return ln, addr, nil
+		}
+		lastErr = err
+	}
+	return nil, "", fmt.Errorf("no free loopback port in %d..%d: %w", startPort, startPort+maxTries-1, lastErr)
+}
+
+func serveWebUI(ln net.Listener, handler http.Handler, openBrowser bool, displayURL string) error {
+	srv := &http.Server{Handler: handler}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	if openBrowser {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			if err := openSystemBrowser(displayURL); err != nil {
+				fmt.Fprintf(os.Stderr, "提示：自动打开浏览器失败（%v），请手动访问 %s\n", err, displayURL)
+			}
+		}()
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-sigCh:
+		fmt.Println("\n正在退出 deadseed-rescue...")
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		return nil
+	}
+}
+
+func runInteractiveDoubleClick() error {
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		if dir != "" && dir != "." {
+			_ = os.Chdir(dir)
+		}
+	}
+	cwd, _ := os.Getwd()
+	ln, addr, err := listenLoopbackWithFallback(18920, 16)
+	if err != nil {
+		return err
+	}
+	displayURL := "http://" + addr
+	tokBytes := make([]byte, 32)
+	if _, err := rand.Read(tokBytes); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	csrfToken := hex.EncodeToString(tokBytes)
+
+	cfg := webUIConfig{
+		Addr:             addr,
+		AllowedSites:     []string{saveanna.DefaultBaseURL},
+		CookieFile:       "baidu_cookie.txt",
+		ManifestPath:     "candidates.json",
+		SaveDir:          saveanna.DefaultPanDir,
+		StatePath:        filepath.Join("state", "probe.jsonl"),
+		PIDFile:          filepath.Join("state", "probe.pid"),
+		LogFile:          filepath.Join("logs", "probe_full.log"),
+		ShareDir:         "shares",
+		ConfigFile:       filepath.Join("state", "webui_config.json"),
+		QBURL:            "http://127.0.0.1:8080",
+		DefaultDelay:     "800ms",
+		SeedStatePath:    filepath.Join("state", "baidu_rescue.jsonl"),
+		SeedPIDFile:      filepath.Join("state", "seed.pid"),
+		SeedLogFile:      filepath.Join("logs", "baidu_rescue_full.log"),
+		PCSGoBin:         findLocalPCSGo(cwd),
+		SeedManifestPath: "",
+	}
+	if pc, err := loadPersistedUIConfig(cfg.ConfigFile); err == nil {
+		if pc.ManifestPath != "" {
+			cfg.ManifestPath = pc.ManifestPath
+		}
+		if pc.DataRoot != "" {
+			cfg.DataRoot = pc.DataRoot
+		}
+		if pc.SaveDir != "" {
+			cfg.SaveDir = pc.SaveDir
+		}
+		if pc.Delay != "" {
+			cfg.DefaultDelay = pc.Delay
+		}
+		if pc.Limit != nil {
+			cfg.DefaultLimit = *pc.Limit
+		}
+		if pc.QBURL != "" {
+			cfg.QBURL = pc.QBURL
+		}
+		if pc.SiteURL != "" {
+			cfg.SiteURL = pc.SiteURL
+		}
+	}
+	if _, err := os.Stat("download_manifest.json"); err == nil {
+		cfg.SeedManifestPath = "download_manifest.json"
+	}
+
+	cookieStatus := "未配置（打开网页后按向导一键登录）"
+	if bduss, _ := baidu.LoadCookie(cfg.CookieFile); bduss != "" {
+		cookieStatus = "已检测到"
+	}
+	pcsStatus := "未检测到（可选：将 BaiduPCS-Go 放到同目录或 bin\\ 下）"
+	if cfg.PCSGoBin != "" {
+		pcsStatus = cfg.PCSGoBin
+	}
+
+	fmt.Println("============================================================")
+	fmt.Printf("  deadseed-rescue %s  正在运行\n", version)
+	fmt.Println("============================================================")
+	fmt.Printf("  控制台地址 : %s\n", displayURL)
+	fmt.Printf("  工作目录   : %s\n", cwd)
+	fmt.Printf("  百度登录   : %s\n", cookieStatus)
+	fmt.Printf("  BaiduPCS-Go: %s\n", pcsStatus)
+	fmt.Println("------------------------------------------------------------")
+	fmt.Println("  请保持本终端窗口打开（开着终端 = 软件正在运行）")
+	fmt.Println("  关闭本窗口或按 Ctrl+C 即可停止控制台")
+	fmt.Println("  命令行帮助 : deadseed-rescue help")
+	fmt.Println("============================================================")
+	return serveWebUI(ln, newWebUIMux(cfg, csrfToken), true, displayURL)
+}
+
 func cmdWebUI(args []string) error {
 	fs := flag.NewFlagSet("ui", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:18920", "Listen address")
+	openBrowser := fs.Bool("open", false, "Automatically open default browser after startup")
 	allowedSite := fs.String("allowed-site", "https://101.saveanna.ru", "Comma-separated allowed https site hosts/URLs")
 	cookieFile := fs.String("cookie-file", "baidu_cookie.txt", "Baidu cookie file path")
 	manifest := fs.String("manifest", "candidates.json", "Candidate manifest JSON path")
@@ -1189,8 +1362,18 @@ func cmdWebUI(args []string) error {
 			cfg.SiteURL = pc.SiteURL
 		}
 	}
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	displayAddr := *addr
+	if host, port, err := net.SplitHostPort(*addr); err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		displayAddr = "127.0.0.1:" + port
+	}
+	displayURL := "http://" + displayAddr
 	fmt.Printf("Deadseed Rescue Go %s Web UI listening on http://%s\n", version, *addr)
-	return http.ListenAndServe(*addr, newWebUIMux(cfg, csrfToken))
+	fmt.Println("保持本终端窗口打开即表示软件正在运行；按 Ctrl+C 或关闭窗口退出。")
+	return serveWebUI(ln, newWebUIMux(cfg, csrfToken), *openBrowser, displayURL)
 }
 
 const webUIHTML = `<!doctype html>

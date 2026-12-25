@@ -24,7 +24,7 @@ import (
 	"deadseed-rescue/internal/torrent"
 )
 
-const version = "0.3.3-go"
+const version = "0.3.4-go"
 
 func safeJoin(root, rel string) (string, error) {
 	if rel == "" || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" || (len(rel) > 1 && rel[1] == ':') {
@@ -104,8 +104,13 @@ type rescueRecord struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+		if err := runInteractiveDoubleClick(); err != nil {
+			fmt.Fprintf(os.Stderr, "\n启动失败: %v\n", err)
+			fmt.Print("按回车键退出...")
+			_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+			os.Exit(1)
+		}
+		return
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]

@@ -29,7 +29,7 @@
 - **Windows**：`deadseed-rescue-go.exe`
 - **Linux / NAS**：`deadseed-rescue-linux-amd64`（下载后执行 `chmod +x deadseed-rescue-linux-amd64`）
 
-> 无需安装运行环境，解压即用。下面命令以 Windows 为例，Linux 将 `.\deadseed-rescue-go.exe` 替换为 `./deadseed-rescue-linux-amd64` 即可。
+> 无需安装运行环境，解压即用。**Windows 直接双击 `deadseed-rescue-go.exe` 即可打开终端并自动弹出网页控制台**——保持终端窗口打开即表示软件正在运行，关闭终端或按 `Ctrl+C` 即可退出（若端口 `18920` 被占用会自动顺延）。命令行用法如下，Linux 将 `.\deadseed-rescue-go.exe` 替换为 `./deadseed-rescue-linux-amd64` 即可。
 
 ---
 

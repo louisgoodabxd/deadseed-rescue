@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -208,5 +210,29 @@ func TestWebUIEndpointsAndSecurity(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/assets", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "101.saveanna.ru") {
 		t.Fatalf("assets %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestListenLoopbackWithFallback(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	_, portStr, err := net.SplitHostPort(occupied.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, addr, err := listenLoopbackWithFallback(port, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if addr == occupied.Addr().String() {
+		t.Fatalf("expected fallback off occupied port %s, got %s", occupied.Addr().String(), addr)
 	}
 }
