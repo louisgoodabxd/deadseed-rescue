@@ -152,3 +152,17 @@ func TestBrowserLoginNonLoopbackRejected(t *testing.T) {
 		t.Fatalf("expected available=false on non-loopback, got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestIsBrowserGone(t *testing.T) {
+	// Stub launcher exit alone must NOT declare the browser window closed
+	// while CDP is still reachable (Windows Edge/Chrome de-elevation handoff).
+	if isBrowserGone(true, 0) || isBrowserGone(true, 1) {
+		t.Fatal("should keep waiting when CDP has fewer than 2 consecutive failures after launcher exit")
+	}
+	if !isBrowserGone(true, 2) {
+		t.Fatal("expected gone after 2 CDP failures once launcher exited")
+	}
+	if isBrowserGone(false, 4) || !isBrowserGone(false, 5) {
+		t.Fatal("expected gone only after 5 CDP failures when launcher is still alive")
+	}
+}

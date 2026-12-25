@@ -451,12 +451,19 @@ func readDevToolsActivePort(dir string, timeout time.Duration, ctx context.Conte
 }
 
 func removeDirRetry(dir string) {
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 16; i++ {
 		if err := os.RemoveAll(dir); err == nil {
 			return
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
 	}
+}
+
+func isBrowserGone(procExited bool, cdpErrs int) bool {
+	if procExited && cdpErrs >= 2 {
+		return true
+	}
+	return cdpErrs >= 5
 }
 
 func (m *browserLoginManager) start(cookieFile, testBaseURL string, onSuccess func(baiduStatusSnapshot)) error {
@@ -519,13 +526,14 @@ func (m *browserLoginManager) start(cookieFile, testBaseURL string, onSuccess fu
 		m.proc = cmd.Process
 		m.mu.Unlock()
 
-		exited := make(chan struct{})
+		waitDone := make(chan struct{})
 		go func() {
 			_ = cmd.Wait()
-			close(exited)
+			close(waitDone)
 		}()
+		exited := waitDone
 
-		cleanup := func() {
+		cleanup := func(closeBrowser bool) {
 			m.mu.Lock()
 			cdp := m.cdp
 			m.cdp = nil
@@ -533,20 +541,22 @@ func (m *browserLoginManager) start(cookieFile, testBaseURL string, onSuccess fu
 			m.cancelF = nil
 			m.mu.Unlock()
 			if cdp != nil {
-				_, _ = cdp.call("Browser.close", nil, 1500*time.Millisecond)
+				if closeBrowser {
+					_, _ = cdp.call("Browser.close", nil, 1500*time.Millisecond)
+				}
 				_ = cdp.Close()
 			}
 			select {
-			case <-exited:
+			case <-waitDone:
 			case <-time.After(2 * time.Second):
 				_ = cmd.Process.Kill()
-				<-exited
+				<-waitDone
 			}
 		}
 
 		port, wsPath, err := readDevToolsActivePort(tmpDir, 20*time.Second, ctx)
 		if err != nil {
-			cleanup()
+			cleanup(true)
 			m.setState(func(s *browserLoginStatus) {
 				s.Running = false
 				if ctx.Err() == context.Canceled {
@@ -563,7 +573,7 @@ func (m *browserLoginManager) start(cookieFile, testBaseURL string, onSuccess fu
 
 		cdp, err := cdpDial("127.0.0.1", port, wsPath, 5*time.Second)
 		if err != nil {
-			cleanup()
+			cleanup(true)
 			m.setState(func(s *browserLoginStatus) {
 				s.Running = false
 				s.State = "failed"
@@ -582,13 +592,15 @@ func (m *browserLoginManager) start(cookieFile, testBaseURL string, onSuccess fu
 		})
 
 		var bdussSeenAt time.Time
+		procExited := false
+		cdpErrs := 0
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
 			select {
 			case <-ctx.Done():
-				cleanup()
+				cleanup(true)
 				m.setState(func(s *browserLoginStatus) {
 					s.Running = false
 					if ctx.Err() == context.Canceled {
@@ -602,19 +614,29 @@ func (m *browserLoginManager) start(cookieFile, testBaseURL string, onSuccess fu
 				})
 				return
 			case <-exited:
-				cleanup()
-				m.setState(func(s *browserLoginStatus) {
-					s.Running = false
-					s.State = "cancelled"
-					s.Message = "登录窗口已关闭，未获取到完整 Cookie"
-					s.FinishedAt = time.Now().Unix()
-				})
-				return
+				// Edge/Chrome on Windows often de-elevates or hands off to a sibling
+				// browser process and exits the initial launcher PID immediately.
+				// Keep polling CDP instead of slamming the live login window shut.
+				procExited = true
+				exited = nil
+				continue
 			case <-ticker.C:
 				raw, err := cdp.call("Storage.getCookies", nil, 3*time.Second)
 				if err != nil {
+					cdpErrs++
+					if isBrowserGone(procExited, cdpErrs) {
+						cleanup(false)
+						m.setState(func(s *browserLoginStatus) {
+							s.Running = false
+							s.State = "cancelled"
+							s.Message = "登录窗口已关闭，未获取到完整 Cookie"
+							s.FinishedAt = time.Now().Unix()
+						})
+						return
+					}
 					continue
 				}
+				cdpErrs = 0
 				var res struct {
 					Cookies []cdpCookie `json:"cookies"`
 				}
@@ -656,7 +678,7 @@ func (m *browserLoginManager) start(cookieFile, testBaseURL string, onSuccess fu
 				if onSuccess != nil {
 					onSuccess(snap)
 				}
-				cleanup()
+				cleanup(true)
 				m.setState(func(s *browserLoginStatus) {
 					s.Running = false
 					s.State = "success"
